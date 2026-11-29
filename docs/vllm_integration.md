@@ -3,8 +3,11 @@
 Status, 2026-11-26: **phases 1-3 implemented** in `integrations/vllm/`
 (usage and measurements: `integrations/vllm/README.md`). Phase 1 gate passed
 (20/20 token-identical); phase 2 gate passed (2.01x KV capacity at 32k, needle
-6/6, decode 107.8 vs stock 102.4 tok/s); phase 3 (routed decode) works but did
+6/6 on a tiled haystack, decode 107.8 vs stock 102.4 tok/s), but vLLM's own
+TurboQuant k8v4 beat it at 16k on capacity (2.12x vs 1.92x) and decode (129.3
+vs 111.0 tok/s) and was not run at 32k; phase 3 (routed decode) works but did
 not pay at 16k-32k, so it is opt-in. Phase 4 (serving under load) is not done.
+The raw gate results were written to /tmp and lost (correction, 2026-11-29).
 
 What the build changed from the design below: vLLM writes the cache one token
 at a time, so the vLLM codec is PER TOKEN (8-bit keys + KIVI's 4-bit values,

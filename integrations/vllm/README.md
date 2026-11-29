@@ -41,11 +41,30 @@ passkey depths, KV capacity from vLLM's own startup line, decode-only tok/s
 | 32k | **DKV k8v4** | 29.4 | 6/6 | **417k (2.01x)** | **107.8** |
 | 32k | DKV k8v4, routed 2048 | 29.4 | 5/6 | 417k (2.01x) | 99.9 (reads 11% of pages) |
 
-Reading: codec pages give ~2x the KV per GPU at stock speed or better, and
-track stock's greedy output more closely than vLLM's own TurboQuant at about
-the same bytes. Routing does not pay at these lengths on this model (scoring
-costs more than the pages it skips) and lost one needle, so it is opt-in.
-One model, one GPU: a starting point, not a claim across models.
+Reading: codec pages give about 2x stock's KV per GPU. **vLLM's own
+TurboQuant k8v4 gives more (2.12x against 1.92x at 16k) and decodes faster
+(129.3 against 111.0 tok/s); it was not run at 32k.** The plugin's one lead is
+closeness to stock's greedy output on 20 short prompts (29.4 against 23.9
+matching tokens of 48, no interval), which says nothing about long-context
+quality. Routing does not pay at these lengths on this model (scoring costs
+more than the pages it skips) and lost one needle, so it is opt-in. The pages
+hold no anchor and no exact window yet, so this is per-token quantization, not
+yet DKV's record design.
+
+Limits of these numbers: one model, one GPU, one request at a time (serving
+under load, phase 4, is not done); the needle haystack is a tiled sentence,
+which inflates recall; and the raw results were written to `/tmp` in WSL and
+are lost, so the table can be rerun but not re-derived. `tests/phase23_gate.py`
+now writes every arm's JSON and engine log under `paper/results/vllm/`.
+
+Install from the public repository (Linux or WSL2, vLLM 0.34.0):
+
+```bash
+pip install "git+https://github.com/Omc12/Differential-KV#subdirectory=integrations/vllm"
+```
+
+Not published to PyPI or proposed upstream: vLLM already ships a faster k8v4
+cache, so this is worth publishing once it carries a DKV piece that beats it.
 
 Tests: `tests/test_slot_codecs.py` (CPU), `tests/test_triton_decode.py`
 (store kernel vs the reference encoder, decode and score kernels vs plain

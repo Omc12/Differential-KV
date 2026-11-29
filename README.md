@@ -412,10 +412,17 @@ per task, so one item moves a score by 6-25 points):
 | Ministral-3-8B | 100 | 100 | 100 | 75 |
 
 **vLLM** ([`integrations/vllm`](integrations/vllm/), vLLM 0.34.0, Qwen2.5-1.5B,
-CUDA graphs on every arm): DKV's `k8v4` codec pages hold **2.01x** stock's KV
-tokens at 32k and decode at 107.8 tok/s (stock 102.4), needle 6/6, and track
-stock's greedy output more closely than vLLM's own TurboQuant k8v4. Routed decode
-over pages did not pay at 16k-32k there and stays opt-in. One model, one GPU.
+CUDA graphs on every arm, one request at a time): the plugin's `k8v4` pages
+(8-bit keys, 4-bit values per token) hold 1.92x stock's KV tokens at 16k and
+2.01x at 32k, decoding at 111.0 and 107.8 tok/s (stock 118.5 and 102.4).
+**vLLM's own TurboQuant k8v4 does better on both at 16k: 2.12x the tokens at
+129.3 tok/s.** It was not run at 32k. The plugin's one lead is closeness to
+stock's greedy output on 20 short prompts (29.4 against 23.9 matching tokens of
+48, no interval). The pages carry no anchor or exact window yet, and routed
+decode over pages did not pay at 16k-32k, so it is opt-in: this is per-token
+quantization, not yet DKV's design. One model, one GPU; the raw results of
+these runs were lost (written to `/tmp`) and the gate now saves them under
+`paper/results/vllm/`.
 
 **What DKV does not do yet:** routing costs quality on some models (above); the
 low-rank store is well below KIVI-4 on quality; MLX and the C++ engine trail the

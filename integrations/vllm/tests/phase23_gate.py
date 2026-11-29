@@ -15,6 +15,16 @@ Measured per arm:
   capacity  KV cache tokens vLLM reports at startup ("GPU KV cache size")
   decode    tokens/s generating 128 tokens after a CTX-token prompt
   routing   share of pages a routed decode step read (dkv_route)
+
+Results are kept in the repository, under paper/results/vllm/<model>_<ctx>/
+(--out-dir to change): one JSON per arm, the arm's full engine log (the
+capacity figure is parsed from it, so it stays checkable) and summary.json.
+The first measurements were written to /tmp and were lost when WSL restarted;
+the README table from them cannot be re-derived, only rerun.
+
+Known limits of this gate: the needle haystack is one tiled sentence, which
+inflates recall (colab/needle_depth_sweep.py explains why), and decode is one
+request at a time, not serving under load.
 """
 import argparse
 import json
@@ -111,17 +121,25 @@ def main():
     ap.add_argument("--arms", nargs="*", default=list(ARMS))
     ap.add_argument("--role", default="")
     ap.add_argument("--out", default="")
+    ap.add_argument("--out-dir", default="",
+                    help="default: paper/results/vllm/<model>_<ctx>/ in this repository")
     a = ap.parse_args()
     if a.role:
         return run_arm(a.role, a.model, a.ctx, a.out)
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    out_dir = a.out_dir or os.path.join(repo, "paper", "results", "vllm",
+                                        f"{a.model.split('/')[-1]}_{a.ctx // 1024}k")
+    os.makedirs(out_dir, exist_ok=True)
     res = {}
     for arm in a.arms:
-        out = f"/tmp/dkv_vllm_p23_{arm}.json"
+        out = os.path.join(out_dir, f"{arm}.json")
         t0 = time.perf_counter()
         p = subprocess.run([sys.executable, __file__, "--role", arm, "--model", a.model,
                             "--ctx", str(a.ctx), "--out", out],
                            capture_output=True, text=True)
         log = p.stdout + p.stderr
+        with open(os.path.join(out_dir, f"{arm}.log"), "w", encoding="utf-8") as f:
+            f.write(log)
         if p.returncode:
             errs = [l for l in log.splitlines()
                     if re.search(r"Error|error:|NotImplemented|not supported", l)
@@ -159,7 +177,17 @@ def main():
               if s.get("pages_total") else "-")
         print(f"{arm:<10} {ex:>11} {pre:>7} {nd:>3}/{len(r['needle']):<3} "
               f"{cap if cap else '-':>10} {rel:>7} {tps:>9.1f} {pr:>10}")
-    json.dump(res, open("/tmp/dkv_vllm_p23_summary.json", "w"))
+    import vllm
+    meta = {"model": a.model, "ctx": a.ctx, "arms": a.arms, "eager": EAGER,
+            "vllm": vllm.__version__, "date": time.strftime("%Y-%m-%d %H:%M:%S")}
+    try:
+        meta["git_rev"] = subprocess.run(["git", "-C", repo, "rev-parse", "--short", "HEAD"],
+                                         capture_output=True, text=True).stdout.strip()
+    except OSError:
+        pass
+    with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as f:
+        json.dump({"meta": meta, "arms": res}, f)
+    print(f"\nresults: {out_dir}")
 
 
 if __name__ == "__main__":

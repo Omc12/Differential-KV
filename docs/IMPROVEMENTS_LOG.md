@@ -10,6 +10,24 @@ Tiers: **T1** offline screen on captured KV (`benchmarks/tier1_screen.py`),
 **T3** batch confirmation. Guardrails a change must not trade away: store bytes,
 reach (peak memory), decode speed, query-agnosticism, exact prefill = dense.
 
+## vLLM backend: summaries corrected, gate results kept in the repo (2026-11-29)
+
+The 2026-11-26 vLLM entry below and the root README quoted the plugin's 32k
+row (2.01x tokens, 107.8 vs stock 102.4 tok/s) and its one lead over vLLM's
+TurboQuant k8v4, but not the 16k row where TurboQuant did better on both.
+No new measurement; the same table, read in full.
+
+| Change | Where | Why |
+|---|---|---|
+| Summaries state TurboQuant k8v4's lead at 16k: 2.12x vs 1.92x tokens, 129.3 vs 111.0 tok/s; TurboQuant not run at 32k | README.md, integrations/vllm/README.md, docs/vllm_integration.md | the omission made the plugin read as ahead of vLLM's in-tree option, which it is not on capacity or speed |
+| Greedy agreement (29.4 vs 23.9 of 48) described as what it is: 20 short prompts, no interval | same | it measures closeness to stock at short length, not long-context quality |
+| The pages are described as per-token quantization with no anchor or exact window | same | that is what `k8v4` is; DKV's record design is not in the plugin yet |
+| `tests/phase23_gate.py` writes each arm's JSON, engine log and `summary.json` (vLLM version, git rev, date) under `paper/results/vllm/<model>_<ctx>/` | integrations/vllm/tests/phase23_gate.py | the first runs wrote to `/tmp` in WSL and are lost, so the table can be rerun but not re-derived |
+| Install line from the public repo (`pip install "git+...#subdirectory=integrations/vllm"`); not published to PyPI or proposed upstream | integrations/vllm/README.md | vLLM already ships a faster k8v4 cache; publish once the plugin carries a DKV piece that beats it |
+
+Still open: TurboQuant at 32k, the needle check on a natural haystack (the
+gate tiles one sentence), and serving under load (phase 4).
+
 ## Router: adaptive growth at any block count; head vote opt-in (V20-V22, 2026-11-27)
 
 Two router defects examined on Qwen2.5-7B and granite; neither change looks at
