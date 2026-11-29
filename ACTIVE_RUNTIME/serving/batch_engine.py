@@ -691,6 +691,19 @@ class ContinuousBatchEngine:
             self._free_session_kv(session_id)
             if self.draft_wrapper is not None:
                 self._free_session_kv(session_id + "_draft", is_draft=True)
+        elif self._model_keeps_layer_state():
+            # Hybrid models (Qwen3.5's gated delta-net layers) keep recurrent
+            # state in the transformers cache, not in DKV's pool. Each request
+            # here starts with req.past_kv = None, so a reused or cloned DKV
+            # history would be read by layers that have forgotten it: measured
+            # in hf_dkv_wrapper as follow-ups at 41.7% against 87.5% re-prefilled.
+            # The wrapper now carries that state across turns; this engine does
+            # not yet, so it re-prefills every turn on such models (correct,
+            # slower). Batched decode on them is a separate open issue: the
+            # batched forward passes no cache at all.
+            self._free_session_kv(session_id)
+            if self.draft_wrapper is not None:
+                self._free_session_kv(session_id + "_draft", is_draft=True)
         elif hasattr(self.wrapper.manager, "get_session_sequence_length"):
             cached_len = self.wrapper.manager.get_session_sequence_length(session_id)
             if cached_len > 0 and cached_len < len(req.prompt_ids):
@@ -784,6 +797,32 @@ class ContinuousBatchEngine:
 
         await self.incoming_queue.put(req)
         return req.chunks_queue
+
+    def _model_keeps_layer_state(self) -> bool:
+        """True if some layer keeps its history in the transformers cache.
+
+        DKV owns every attention layer's history; a transformers cache built
+        for the model whose layers are all plain `DynamicLayer`s therefore
+        carries nothing across turns. Any other layer type (a hybrid's
+        linear-attention layer) does, and reusing DKV's history without it is
+        wrong. Unknown layouts count as stateful.
+        """
+        cached = getattr(self, "_keeps_layer_state", None)
+        if cached is not None:
+            return cached
+        state = True
+        try:
+            from transformers.cache_utils import DynamicCache
+            layers = getattr(DynamicCache(config=self.wrapper.model.config), "layers", None)
+            if layers:      # no layers pre-built = layout unknown = stateful
+                state = any(type(l).__name__ != "DynamicLayer" for l in layers)
+        except Exception:                                        # noqa: BLE001
+            state = True
+        self._keeps_layer_state = state
+        if state:
+            print("[DKV BatchEngine] model keeps layer state outside DKV (hybrid): "
+                  "every turn is prefilled in full.", flush=True)
+        return state
 
     def cancel(self, session_id: str, free_kv: bool = True):
         """Mark requests for this session_id as cancelled and free their KV cache immediately."""

@@ -10,6 +10,44 @@ Tiers: **T1** offline screen on captured KV (`benchmarks/tier1_screen.py`),
 **T3** batch confirmation. Guardrails a change must not trade away: store bytes,
 reach (peak memory), decode speed, query-agnosticism, exact prefill = dense.
 
+## Multi-turn: follow-ups lost the hybrid's recurrent state; fixed (V23, 2026-11-30)
+
+First scored multi-turn test (`benchmarks/bench_multiturn_cuda.py`): one
+natural-text document with 20 facts "The access code for <Name> is <7
+digits>.", 5 asked one per turn, Qwen3.5-4B, 6 conversations. Each follow-up
+is answered **as served** (session extended in place) and **from scratch**
+(the identical transcript, the arm's own earlier answers included, prefilled
+in a fresh session); served - scratch is the multi-turn effect alone. Dense
+runs both modes as the control that must read zero.
+
+| arm | ctx | follow-ups served | from scratch | served - scratch | identical text |
+|---|---|---|---|---|---|
+| dense | 8k | 100% | 100% | 0 | 24/24 |
+| dense | 32k | 100% | 100% | 0 | 24/24 |
+| DKV codes, before | 8k | **41.7%** | 87.5% | -45.8 [-70.8, -20.8] | 8/24 |
+| DKV codes, before | 32k | **12.5%** | 66.7% | -54.2 [-79.2, -25.0] | 4/24 |
+| DKV codes, fixed | 8k | 95.8% | 95.8% | 0 | 24/24 |
+| DKV codes, fixed | 32k | 83.3% | 83.3% | 0 | 24/24 |
+
+Wrong answers before the fix were another person's code, a repeat of an
+earlier turn's answer, or (at 32k) a refusal ("I do not have access to private
+access codes") -- the document was gone.
+
+| Finding | Evidence | Action |
+|---|---|---|
+| **Not compression.** The lossless codec (`examples.lossless_codec:LOSSLESS`) failed on the same turns with the same wrong codes (7540514, 8997882) | `v23b_lossless.log`, 1 conversation before the run was stopped | the gap is in session reuse |
+| **Hybrid models only.** Qwen2.5-7B (attention in every layer), 8k, 4 conversations: served = scratch on 16/16 follow-ups | `multiturn/Qwen2.5-7B-Instruct_dkv_prefix_8k.jsonl` | - |
+| **Bug: a follow-up built a fresh transformers cache.** DKV holds the attention layers' history; every other layer's state is in the cache threaded through prefill and decode. On Qwen3.5 that is 24 of 32 layers (gated delta-net conv and recurrent state). `generate()` created a new `DynamicCache` every call, so on a reused session those layers restarted from zero at position `cached_len` | `hf_dkv_wrapper.py` prefill setup | fixed: the cache is kept per session at the end of `generate()` with the number of tokens it has processed (`cur_pos`), and reused only when that equals the DKV history length. A stateful cache that is missing or out of step forces a full re-prefill. Rollback drops a stateful cache; clone does not share it. The "Reusing KV cache" line now prints only once reuse is certain |
+| Same flaw in the batch engine: each request starts with `req.past_kv = None` | `batch_engine.py` | on models whose cache keeps layer state (any layer type other than `DynamicLayer`), every turn is prefilled in full: correct, slower. Carrying the state across turns there is not done |
+| **Open: batched decode on hybrids passes no cache** (`past_key_values=(_req0.past_kv if _solo else None)`), so with more than one request in a decode batch the recurrent layers lose their state every step | `batch_engine.py` | not fixed, not measured; single-request paths are unaffected |
+| The 1.8 s / 2.8 s follow-up timings quoted in the paper draft (Sep 2026, Qwen3.5-4B) were measured on the broken path | `paper/results/multiquery/` | rerun before quoting |
+
+DKV's 32k score (83.3%) against dense's 100% is the store and router on 20
+lookalike facts, not the multi-turn path: served and scratch agree exactly.
+Tests: `ACTIVE_RUNTIME/tests/test_multiturn_model_state.py` (8). Campaign
+`benchmarks/campaigns/run_v23_multiturn.cmd`; logs `paper/results/campaign/v23*.log`;
+results `paper/results/multiturn/`.
+
 ## vLLM backend: summaries corrected, gate results kept in the repo (2026-11-29)
 
 The 2026-11-26 vLLM entry below and the root README quoted the plugin's 32k

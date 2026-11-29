@@ -411,6 +411,14 @@ per task, so one item moves a score by 6-25 points):
 | gemma-4-12B | 100 | 93.8 | 93.8 | 75 |
 | Ministral-3-8B | 100 | 100 | 100 | 75 |
 
+**Multi-turn** (`benchmarks/bench_multiturn_cuda.py`, Qwen3.5-4B, 6
+conversations x 5 questions over one document with 20 lookalike facts): until
+2026-11-30, follow-up turns on hybrid models lost the recurrent layers' state
+and scored 41.7% (8k) and 12.5% (32k) against 87.5% and 66.7% for the same
+transcript read fresh. Fixed: follow-ups now match a fresh read exactly
+(95.8% and 83.3%, 24/24 identical answers each; dense 100%). Batched decode of
+several requests on hybrid models still passes no cache and is not yet fixed.
+
 **vLLM** ([`integrations/vllm`](integrations/vllm/), vLLM 0.34.0, Qwen2.5-1.5B,
 CUDA graphs on every arm, one request at a time): the plugin's `k8v4` pages
 (8-bit keys, 4-bit values per token) hold 1.92x stock's KV tokens at 16k and

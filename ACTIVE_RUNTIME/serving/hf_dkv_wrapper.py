@@ -458,6 +458,32 @@ if torch.cuda.is_available():
 else:
     _compiled_sample_fn = _sample_logits
 
+
+def _hf_cache_holds_state(cache) -> bool:
+    """True if a transformers cache carries any tensor state.
+
+    DKV-patched attention layers never write into it, so on an attention-only
+    model it stays empty and is valid at any length. Any other layer -- a
+    gated delta-net's conv and recurrent states on Qwen3.5, an unpatched
+    attention layer's keys -- makes it the only record of that layer's history.
+    A cache whose layout cannot be inspected is treated as stateful.
+    """
+    layers = getattr(cache, "layers", None)
+    if layers is None:
+        return True
+
+    def _has(v):
+        if torch.is_tensor(v):
+            return v.numel() > 0
+        if isinstance(v, dict):
+            return any(_has(x) for x in v.values())
+        if isinstance(v, (list, tuple)):
+            return any(_has(x) for x in v)
+        return False
+
+    return any(_has(v) for layer in layers for v in vars(layer).values())
+
+
 def _normalize_references(text: str) -> str:
     """Normalise citation-list formatting inconsistencies produced by the model."""
     lines = text.split('\n')
@@ -1792,8 +1818,41 @@ class PyTorchDKVHFWrapper:
                 stored_ids = getattr(self, "_session_token_ids", {}).setdefault(session_id, [])
                 if len(stored_ids) >= seq_len and prompt_ids[:seq_len] == stored_ids[:seq_len]:
                     cached_len = seq_len
-                    print(f"[DKV Wrapper] Found cached history for session {session_id}: length {cached_len} tokens. Reusing KV cache!")
-                    
+
+        # ── The rest of the model's state must come back too ────────────────
+        # DKV holds the attention layers' history; every OTHER layer's state
+        # lives in the transformers cache threaded through prefill and decode.
+        # On a hybrid (Qwen3.5: 24 of 32 layers are gated delta-net) that is the
+        # recurrent state of most of the network. A follow-up turn used to build
+        # a fresh cache here, so those layers restarted from zero at position
+        # cached_len and read the follow-up as if the document had never been
+        # there. Measured (benchmarks/bench_multiturn_cuda.py, Qwen3.5-4B 8k):
+        # served 41.7% vs the same transcript prefilled fresh 87.5%, and the
+        # lossless codec failed on the same turns with the same wrong codes;
+        # Qwen2.5-7B (attention only, nothing in that cache) matched 16/16.
+        # The cache is kept per session at the end of generate() with the number
+        # of tokens it has processed, and reused only if that equals cached_len.
+        # A stateful cache that is missing or out of step forces a full
+        # re-prefill: correct, only slower.
+        _reuse_hf_cache = None
+        if cached_len > 0:
+            _stored = getattr(self, "_session_hf_cache", {}).get(session_id)
+            if _stored is not None and _stored[1] == cached_len:
+                _reuse_hf_cache = _stored[0]
+            elif _stored is not None and _hf_cache_holds_state(_stored[0]):
+                print(f"[DKV Wrapper] session {session_id}: model state covers "
+                      f"{_stored[1]} tokens, DKV history {cached_len}; re-prefilling "
+                      f"from scratch.", flush=True)
+                cached_len = 0
+            elif _stored is None and getattr(self, "_model_has_cache_state", True):
+                print(f"[DKV Wrapper] session {session_id}: no saved model state for "
+                      f"the non-DKV layers; re-prefilling from scratch.", flush=True)
+                cached_len = 0
+        getattr(self, "_session_hf_cache", {}).pop(session_id, None)
+        if cached_len > 0:
+            # Printed only once the reuse is certain: harnesses count it.
+            print(f"[DKV Wrapper] Found cached history for session {session_id}: length {cached_len} tokens. Reusing KV cache!")
+
         if cached_len == 0:
             self.manager.clear_session(session_id)
             if not hasattr(self, "_session_token_ids"):
@@ -1873,8 +1932,8 @@ class PyTorchDKVHFWrapper:
             _prefill_cache_bits = int(os.environ.get("DKV_PREFILL_CACHE_BITS", "16"))
         except ValueError:
             _prefill_cache_bits = 16
-        prefill_cache = None
-        if _prefill_cache_bits in (4, 8):
+        prefill_cache = _reuse_hf_cache
+        if prefill_cache is None and _prefill_cache_bits in (4, 8):
             try:
                 from transformers.cache_utils import QuantizedCache
                 _backend = os.environ.get("DKV_PREFILL_CACHE_BACKEND", "hqq")
@@ -3038,6 +3097,18 @@ class PyTorchDKVHFWrapper:
         # Store the generated tokens to the session token cache
         self._session_token_ids[session_id] = generated
 
+        # Keep the non-DKV layers' state for the next turn (see the reuse check
+        # above). cur_pos counts every token that went through a forward: the
+        # last sampled token is appended to `generated` but not forwarded, which
+        # is also what the DKV session holds, so the two agree.
+        if not hasattr(self, "_session_hf_cache"):
+            self._session_hf_cache = {}
+        if past_kv is not None:
+            self._session_hf_cache[session_id] = (past_kv, int(cur_pos))
+            self._model_has_cache_state = _hf_cache_holds_state(past_kv)
+        else:
+            self._session_hf_cache.pop(session_id, None)
+
         # Clear loop detection state for this session after generation completes
         self._hf_loop_detected = False
         self._hf_loop_idx = None
@@ -3051,14 +3122,26 @@ class PyTorchDKVHFWrapper:
     def rollback_session(self, session_id: str, target_len: int, clear_srl: bool = False):
         if hasattr(self, "manager") and self.manager is not None:
             self.manager.rollback_session(session_id, target_len, clear_srl=clear_srl)
+        # A recurrent state cannot be rolled back; drop it so the next turn
+        # re-prefills. A cache holding no state is still valid at any length.
+        _st = getattr(self, "_session_hf_cache", {}).get(session_id)
+        if _st is not None:
+            if _hf_cache_holds_state(_st[0]):
+                self._session_hf_cache.pop(session_id, None)
+            else:
+                self._session_hf_cache[session_id] = (_st[0], int(target_len))
 
     def clone_session(self, src_sid: str, dst_sid: str):
         if hasattr(self, "manager") and self.manager is not None:
             self.manager.clone_session(src_sid, dst_sid)
+        # The model-state cache is not cloned (the next forward mutates it in
+        # place). On a model whose cache holds state the clone re-prefills,
+        # which is correct; on one whose cache holds none it gets a fresh one.
 
     def clear_session(self, session_id: str):
         if hasattr(self, "manager") and self.manager is not None:
             self.manager.clear_session(session_id)
+        getattr(self, "_session_hf_cache", {}).pop(session_id, None)
 
     def _custom_sample(self, logits):
         probs = torch.softmax(logits, dim=-1)
