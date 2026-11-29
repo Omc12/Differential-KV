@@ -76,7 +76,7 @@ set DKV_PREFILL_SDPA=1
 set DKV_STREAM_ELASTIC=1
 set DKV_STREAMING_COMPRESS=auto
 set DKV_STREAM_AUTO_TOKENS=98304
-"%PY%" benchmarks\run_ruler_cuda.py --model %QW% --arm dkv --preset mid --min-length 131072 --max-length 131072 --per-task 10 --data %CD%\%R%\ruler_data\Qwen3.5-4B --out %R%\ruler\V24_Qwen3.5-4B_codes4_auto_131k.jsonl
+"%PY%" benchmarks\run_ruler_cuda.py --model %QW% --arm dkv --preset mid --min-length 131072 --max-length 131072 --per-task 10 --data "%CD%\%R%\ruler_data\Qwen3.5-4B" --out %R%\ruler\V24_Qwen3.5-4B_codes4_auto_131k.jsonl
 endlocal
 echo === V24 P4 DONE ===
 echo V24 COMPLETE

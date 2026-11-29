@@ -10,6 +10,69 @@ Tiers: **T1** offline screen on captured KV (`benchmarks/tier1_screen.py`),
 **T3** batch confirmation. Guardrails a change must not trade away: store bytes,
 reach (peak memory), decode speed, query-agnosticism, exact prefill = dense.
 
+## Overnight on the current build: speed, multi-turn, fidelity (V24, 2026-11-30)
+
+Build e6ef53ea (multi-turn fix 28505c35 + fused codes kernel), defaults,
+`benchmarks/campaigns/run_v24_overnight.cmd`, log `paper/results/campaign/v24.log`.
+The `dkv_core` tracebacks in the log are the optional native module's import
+probe, not failures.
+
+**End-to-end decode** (`context_ladder.py`, codes store, gen 128, one run per
+point unless noted):
+
+| model, mode, ctx | kernel on | kernel off (`DKV_CODES_FUSED=0`) | note |
+|---|---|---|---|
+| granite-4.2-8b, exact, 16k | **7.16 tok/s**, TTFT 13.3 s | 4.48 tok/s, TTFT 13.4 s | **1.60x**; peak 10.24 GB both |
+| granite-4.2-8b, exact, 24k | 6.69 | 3.63 | both SPILLED (12.12 GB): host-memory bound, ratio not a compute number |
+| Qwen3.5-4B, streaming, 131k | 6.59 (6.98 on a repeat) | 6.72 | **kernel never ran**: counted, 1,024 of 1,024 DKV layer-steps fit the remat cache (`_remat_fits` true), 0 fused calls. Same path both rows |
+| Qwen3.5-4B, streaming, 262k | 6.38, TTFT 571 s, peak 9.34 GB | - | V5 (2026-10-21): 7.18, 524 s, 10.35 GB. One run |
+
+So the kernel pays where a layer cannot keep its rebuilt blocks: dense-attention
+models near the card (granite). On Qwen3.5-4B at 131k memory allows every
+layer's cache, and the cache hit is faster than the kernel anyway.
+
+**131k vs V5: prefill is ~10% slower on this build, decode is not.** V5's own
+code (6ff3e50a) re-run today: TTFT 99.5 s, 6.83 tok/s, peak 8.88 GB; current:
+TTFT 112-113 s (3 runs), 6.59-6.98 tok/s, peak 9.43 GB. Bisected over the 17
+runtime commits (131k, same env): a9d6e032 102.3 s / 8.88 GB -> **6db9743a
+147.0 s / 6.82 GB** (token-budget elastic window) -> 7b7c721c 114.3 s / 9.30 GB
+(card-derived `auto` budget, made for repeatable answers). The remaining
++10% TTFT and +0.55 GB are that budget's trade, not a defect; not changed.
+
+**Multi-turn, current build** (V23 protocol):
+
+| model | ctx | arm | turn 1 | follow-ups served | from scratch | identical text |
+|---|---|---|---|---|---|---|
+| Qwen3.5-4B | 8k | DKV | 100% | 95.8% | 95.8% | 24/24 |
+| Qwen3.5-4B | 32k | DKV | 83.3% | 83.3% | 83.3% | 24/24 |
+| Qwen2.5-7B | 32k | dense | 100% | 100% | 100% | 16/16 |
+| Qwen2.5-7B | 32k | DKV | 75% | **62.5%** | 62.5% | 14/16 |
+
+The fix holds on the kernel build (Qwen3.5-4B equals the V23 rows exactly).
+Qwen2.5-7B at 32k loses to dense, but served == scratch: the loss is the
+single-read quality on this model (its known 32k gap, decode KL 0.036 vs
+KIVI-4 0.016), not session reuse. 4 conversations: one moves a turn by 25 pts.
+
+**Decode fidelity, six models at 32k** (V22b prompts, arm `codes_v24`, stores
+`paper/results/diag/v16`), against the V22b default row from the same files:
+
+| model | KL V22b -> V24 | top-1 | harness decode tok/s V22b -> V24 |
+|---|---|---|---|
+| SmolLM3-3B | 0.0060 -> 0.0041 | 1.000 -> 1.000 | 7.84 -> 9.08 |
+| Phi-4-mini-reasoning | 0.0069 -> 0.0069 | 1.000 -> 1.000 | 11.06 -> 11.56 |
+| Qwen3.5-2B | 0.0012 -> 0.0012 | 0.986 -> 0.986 | 14.77 -> 16.15 |
+| Ministral-3-8B | 0.0021 -> 0.0021 | 1.000 -> 1.000 | 1.92 -> **5.45** (spills, 13.35 GB) |
+| Qwen2.5-7B | 0.0362 -> 0.0362 | 0.958 -> 0.958 | 10.38 -> 11.37 |
+| granite-4.2-8b | 0.1048 -> 0.1077 | 0.970 -> 0.960 | 1.65 -> **5.43** (spills, 13.95 GB) |
+
+Quality unchanged within the kernel's measured +0.001 (granite: one token of
+100 changes top-1). The two 8B models spill in this harness both before and
+after; their ~3x is the kernel not materialising 16-bit blocks in spilled
+memory, so read it as host-bound, not as a compute speedup.
+
+RULER 131k (P4) failed on an unquoted data path containing a space; fixed in the
+script, re-run as `v24_p4.log`.
+
 ## Fused codes-store decode kernel; cheaper memory gate (V24a, 2026-11-30)
 
 **Where decode time goes first** (cProfile and torch.profiler over 8-10 decode

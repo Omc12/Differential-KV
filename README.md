@@ -371,30 +371,37 @@ better). 4 prompts, 32 decode tokens each.
 
 | model | KIVI-4 (tiled) | DKV codes (default, routed) | DKV codes, every block read | DKV low rank | decode tok/s, KIVI-4 / DKV |
 |---|---|---|---|---|---|
-| SmolLM3-3B | 0.0077 | **0.0060** | 0.0041 | 0.128 | 3.6 / **7.8** |
-| Phi-4-mini | 0.0223 | **0.0069** | 0.0052 | 0.211 | 3.8 / **11.1** |
-| Qwen3.5-2B | 0.0071 | **0.0012** | 0.0022 | 0.0042 | 11.9 / **14.8** |
-| Ministral-3-8B | **0.0013** | 0.0021 | 0.0020 | 0.324 | 3.7 / 1.9 (spills) |
-| Qwen2.5-7B | **0.0155** | 0.036 | 0.047 | 0.789 | 4.8 / **10.4** |
-| granite-4.2-8b | 0.0066 | 0.105 | **0.0013** | 0.372 | 3.1 / 1.6 (spills) |
+| SmolLM3-3B | 0.0077 | **0.0041** | 0.0041 | 0.128 | 3.6 / **9.1** |
+| Phi-4-mini | 0.0223 | **0.0069** | 0.0052 | 0.211 | 3.8 / **11.6** |
+| Qwen3.5-2B | 0.0071 | **0.0012** | 0.0022 | 0.0042 | 11.9 / **16.2** |
+| Ministral-3-8B | **0.0013** | 0.0021 | 0.0020 | 0.324 | 3.7 / 5.4 (DKV spills) |
+| Qwen2.5-7B | **0.0155** | 0.036 | 0.047 | 0.789 | 4.8 / **11.4** |
+| granite-4.2-8b | 0.0066 | 0.108 | **0.0013** | 0.372 | 3.1 / 5.4 (DKV spills) |
 
-The routed column is the current default (2026-11-27: value-store fix, and
-adaptive block growth at any block count; before it Qwen2.5-7B 0.101, granite
-0.111). The every-block and low-rank columns predate the value fix except for
-Qwen2.5-7B and granite. Reading it:
+The routed column is the current default (2026-11-30 build with the fused
+codes decode kernel; 2026-11-27: value-store fix, and adaptive block growth at
+any block count; before it Qwen2.5-7B 0.101, granite 0.111). The every-block
+and low-rank columns predate the value fix except for Qwen2.5-7B and granite.
+Reading it:
 
 * With every block read, the default store is below KIVI-4 on 4 of these 6
   models and tied on Ministral (0.0020 vs 0.0013; the routed arm's paired 95%
   CI spans zero). Where DKV loses, routing is most of the loss
-  (granite: 0.105 routed, 0.0013 reading everything; `DKV_ROUTE_HEADS=vote`
+  (granite: 0.108 routed, 0.0013 reading everything; `DKV_ROUTE_HEADS=vote`
   gets granite to 0.066 but costs SmolLM3, so it is opt-in).
 * Qwen2.5-7B's remaining gap is the model's numerics, not the store: a lossless
   codec through the same pipeline scores 0.042, and the model's own dense eager
   and dense SDPA prefills differ more than DKV and dense do.
-* DKV decodes 1.2-2.9x faster than tiled KIVI-4 in this harness (both without
+* DKV decodes 1.4-3.0x faster than tiled KIVI-4 in this harness (both without
   CUDA graphs) wherever it fits the card. Its
   cost is memory: exact prefill holds the prompt in 16 bits, so the two 8B models
-  spill past 12.9 GB at 32k (`DKV_STREAMING_COMPRESS=1` fits them).
+  spill past 12.9 GB at 32k (`DKV_STREAMING_COMPRESS=1` fits them); their
+  speeds above are host-memory bound.
+* The fused 4-bit decode kernel (2026-11-30) serves the layers that cannot
+  keep a cached copy of their routed blocks. End to end on granite at 16k
+  (exact, fits the card): 7.2 tok/s with it, 4.5 without, same answers to
+  within KL +0.001. Where every layer can cache (Qwen3.5-4B at 131k) it never
+  runs and speed is unchanged.
 * The gemma-4 models are left out: their DKV arms are not yet comparable.
 
 **RULER 32k** (`benchmarks/run_ruler_cuda.py`, official generators; one item
@@ -416,7 +423,9 @@ conversations x 5 questions over one document with 20 lookalike facts): until
 2026-11-30, follow-up turns on hybrid models lost the recurrent layers' state
 and scored 41.7% (8k) and 12.5% (32k) against 87.5% and 66.7% for the same
 transcript read fresh. Fixed: follow-ups now match a fresh read exactly
-(95.8% and 83.3%, 24/24 identical answers each; dense 100%). Batched decode of
+(95.8% and 83.3%, 24/24 identical answers each; dense 100%). On Qwen2.5-7B at
+32k (4 conversations) DKV scores 62.5% against dense's 100%, the same served
+or read fresh: the model's single-read gap at that length, not reuse. Batched decode of
 several requests on hybrid models still passes no cache and is not yet fixed.
 
 **vLLM** ([`integrations/vllm`](integrations/vllm/), vLLM 0.34.0, Qwen2.5-1.5B,

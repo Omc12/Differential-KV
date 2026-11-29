@@ -1,0 +1,17 @@
+{
+  "arm": "dense",
+  "asked": 5,
+  "ctx": 32768,
+  "dkv_decode_rev": "b6a63e029be6",
+  "dkv_env": {
+    "DKV_TRITON_STRICT": "1"
+  },
+  "dkv_store": null,
+  "facts": 20,
+  "gen": 24,
+  "label": "dense",
+  "model": "Qwen/Qwen2.5-7B-Instruct",
+  "preset": "mid",
+  "protocol": "multiturn-v1",
+  "quant": "nf4"
+}
