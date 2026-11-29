@@ -10,6 +10,34 @@ Tiers: **T1** offline screen on captured KV (`benchmarks/tier1_screen.py`),
 **T3** batch confirmation. Guardrails a change must not trade away: store bytes,
 reach (peak memory), decode speed, query-agnosticism, exact prefill = dense.
 
+## Fused codes-store decode kernel; cheaper memory gate (V24a, 2026-11-30)
+
+**Where decode time goes first** (cProfile and torch.profiler over 8-10 decode
+steps, serving config, codes store; cProfile inflates ~1.5x):
+
+| model, ctx | per token | the model's own layers | DKV attention | note |
+|---|---|---|---|---|
+| Qwen3.5-4B, 32k | ~145 ms | gated delta-net ~69 ms (24 layers, torch fallback: `flash-linear-attention` not installed), 4-bit linears ~56 ms | ~30 ms (8 layers) | ~3,500 launches/token; GPU busy ~30 ms. Every arm (dense, KIVI, DKV) pays the first two |
+| granite-4.2-8b, 16k | ~180 ms | 4-bit linears ~36 ms | **~120 ms** (40 layers) | 16 of 40 layers REBUILT their routed blocks every step (`_remat_fits` false near the card's limit), with ~17 `.item()` syncs/token; `_remat_fits` itself ~14 ms |
+
+So on the hybrid, DKV kernels alone cannot move decode much; installing the
+delta-net fast path would, for every arm. On a dense-attention model DKV's
+per-step rebuild dominates -- and streaming prompts always rebuild (the cache
+is off there).
+
+| Change | Switch | Default | Evidence |
+|---|---|---|---|
+| **Fused Triton kernel for the codes store** (`native_core/sparse_decode/codes_attend.py`): per (routed block, KV head, split) it unpacks the 4-bit codes, adds the anchor, applies RoPE at each row's position (partial RoPE supported), scores the query group and keeps an online softmax; partials merge with the rotated window by log-sum-exp. Used only where the layer would rebuild that step (`_remat_attend_impl`: no cache hit and `_nostore`), unrotated pools, the fast-attend path | `DKV_CODES_FUSED` | **1** | per layer, RTX 4070 SUPER: granite shapes 0.74 vs 4.01 ms (16 blocks), 2.13 vs 18.07 (64); Qwen3.5 shapes 0.68 vs 3.34, 2.39 vs 15.57. A cache hit is still faster (0.23-0.79 ms), so it never replaces one. Dots take 16-bit operands with fp32 accumulation (exact fp32 dots: 2.1 ms at 16 blocks, compute-bound); dequant, RoPE and softmax fp32 |
+| Kernel against an fp32 reference built from the pool's own (de)quantizers | - | - | `tests/test_codes_attend.py` (9): granite and Qwen3.5 shapes, partial and empty blocks, window on/off, current-token row, non-default scale |
+| Real decode, every layer forced onto it (`DKV_REMAT_RESERVE_GB=100`), fused vs the rebuild it replaces | - | - | Qwen3.5-4B 32k (10 steps): KL 0.0000 both, decode **12.6 vs 9.4 tok/s**. granite 16k (38 steps): KL 0.0037 vs 0.0026, paired +0.0010 [+0.0002, +0.0021], top-1 1.000 both, dNLL +0.002 vs +0.003, decode **8.8 vs 4.4 tok/s**. Default config (memory-gated cache plus fused where it cannot cache): granite 8.9 tok/s, KL 0.0029 |
+| `_remat_fits` reads the allocator's raw counters (`torch._C._cuda_memoryStats`) once, instead of `memory_reserved()` + `memory_allocated()` | - | on | ~6 us vs ~110 us per call; it runs on every DKV layer every step |
+
+Logs `paper/results/campaign/v24a_fused_fidelity_{qwen,granite}.log`,
+summaries `paper/results/diag/v24/`. The overnight campaign
+(`benchmarks/campaigns/run_v24_overnight.cmd`) measures end-to-end decode at
+131k-262k, multi-turn, the six-model fidelity panel and RULER at 131k on this
+build.
+
 ## Multi-turn: follow-ups lost the hybrid's recurrent state; fixed (V23, 2026-11-30)
 
 First scored multi-turn test (`benchmarks/bench_multiturn_cuda.py`): one

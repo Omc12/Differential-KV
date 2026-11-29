@@ -788,8 +788,18 @@ def _remat_fits(pool, block_indices) -> bool:
         # expanded K/V for SDPA among them) pushed reserved past the card, and
         # with 1.5 GB granite hybrid streaming at 65k reached 12.17 GB reserved
         # (spill line 12.11); 2.5 GB: 11.70, ok, 383 s vs 478 s.
-        after = max(torch.cuda.memory_reserved(),
-                    torch.cuda.memory_allocated() + need + reserve)
+        # One raw allocator read, not memory_reserved() + memory_allocated():
+        # each public call flattens the whole nested stats dict in Python
+        # (~55 us), and this runs on every DKV layer of every decode step --
+        # 14 ms of host time per token on granite (40 layers) by cProfile.
+        # Same counters, ~6 us.
+        try:
+            _st = torch._C._cuda_memoryStats(torch.cuda.current_device())
+            _res = _st["reserved_bytes"]["all"]["current"]
+            _alc = _st["allocated_bytes"]["all"]["current"]
+        except Exception:                                        # noqa: BLE001
+            _res, _alc = torch.cuda.memory_reserved(), torch.cuda.memory_allocated()
+        after = max(_res, _alc + need + reserve)
         return after < 0.94 * total
     except Exception:                                            # noqa: BLE001
         return False
@@ -1283,6 +1293,30 @@ def _remat_attend_impl(kv_manager, sid, captured_layer_idx, current_version,
     _hit = _rc.get(_rkey)
     if _hit is None and _nostore:
         _rc.invalidate_layer(captured_layer_idx)
+        # ── Codes store, nothing cached, nothing may be kept: fused kernel ──
+        # The step would rebuild every routed block at 16 bits and attend it
+        # (_materialise below), a dozen ops with host syncs, on every token --
+        # which is every streaming token at length and every layer whose entry
+        # does not fit. codes_attend reads the 4-bit codes directly: dequant,
+        # anchor, RoPE at each row's position, online softmax, in one kernel per
+        # layer, then a log-sum-exp merge with the (already rotated) window.
+        # 5-8.5x less attention time per layer than the rebuild it replaces
+        # (codes_attend.py). Unrotated pools only: the kernel applies RoPE.
+        # DKV_CODES_FUSED=0 restores the rebuild.
+        if _fast and not _psr():
+            from native_core.sparse_decode.codes_attend import (
+                applies as _ca_applies, codes_fused_attend as _ca_attend,
+                codes_fused_enabled as _ca_on,
+            )
+            if _ca_on() and _ca_applies(pool) is None and cos_all is not None:
+                _scale = getattr(pool, "dkv_attn_scale", None)
+                if _scale is None:
+                    _scale = getattr(kv_manager, "dkv_attn_scale", None)
+                out = _ca_attend(q, pool, block_indices, anchor_indices, cos_all,
+                                 sin_all, dense_k, dense_v, dense_len,
+                                 num_key_value_groups, _scale, curr_kv=curr_kv)
+                _remat_advance_step(_ws, _mid, captured_layer_idx, _step)
+                return out
     # RAW on an unrotated pool -- see the rotation right after _rb below, and
     # the `raw_k` note in _gather_routed_blocks_for_kernel. On a rotated pool
     # the pool already holds post-RoPE keys and nothing rotates either way,
