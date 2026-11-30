@@ -418,6 +418,13 @@ per task, so one item moves a score by 6-25 points):
 | gemma-4-12B | 100 | 93.8 | 93.8 | 75 |
 | Ministral-3-8B | 100 | 100 | 100 | 75 |
 
+**RULER 131k** (Qwen3.5-4B, 13 tasks x 10 items, codes store with streaming
+prefill, 3.0x smaller KV than dense): DKV **93.6**, dense 93.5, KIVI-4 (tiled)
+94.2. Paired over the 130 items, DKV vs dense +0.1 [-1.7, +2.2] and vs KIVI-4
+-0.6 [-3.1, +1.7]: not resolved, i.e. level. The October build scored 87.2
+(-6.3 [-11.3, -1.6] vs dense); most of the gain is niah_multikey_3 (30 -> 100).
+The dense and KIVI-4 rows are from October's run of the same items.
+
 **Multi-turn** (`benchmarks/bench_multiturn_cuda.py`, Qwen3.5-4B, 6
 conversations x 5 questions over one document with 20 lookalike facts): until
 2026-11-30, follow-up turns on hybrid models lost the recurrent layers' state

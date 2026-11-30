@@ -70,8 +70,28 @@ Quality unchanged within the kernel's measured +0.001 (granite: one token of
 after; their ~3x is the kernel not materialising 16-bit blocks in spilled
 memory, so read it as host-bound, not as a compute speedup.
 
-RULER 131k (P4) failed on an unquoted data path containing a space; fixed in the
-script, re-run as `v24_p4.log`.
+**RULER 131k** (P4, V10P protocol: answer prefix, 13 tasks x 10 items,
+Qwen3.5-4B, codes store, streaming `auto`; store
+`paper/results/ruler/V24_Qwen3.5-4B_codes4_auto_131k.jsonl`, log
+`paper/results/campaign/v24_p4.log`). The first attempt failed on an unquoted
+data path containing a space; fixed in the script.
+
+| arm | avg | paired vs V24 (130 items, 95% CI) |
+|---|---|---|
+| DKV codes, V24 (this build) | **93.6** | - |
+| DKV codes, V10P (October build, decode rev 9992edc0) | 87.2 | V24 - V10P **+6.35 [+2.15, +11.04]** |
+| dense tiled (V10P) | 93.5 | V24 - dense +0.08 [-1.69, +2.15] |
+| KIVI-4 tiled (V10P) | 94.2 | V24 - KIVI-4 -0.62 [-3.08, +1.69] |
+
+Per task V10P -> V24: niah_multikey_3 30 -> 100, niah_multivalue 97.5 -> 100,
+cwe 80 -> 90, qa_1 70 -> 80, qa_2 60 -> 50; the rest unchanged (100, fwe 96.7).
+V10P codes vs dense was -6.27 [-11.27, -1.62]; this build closes that gap.
+Which November change did it is not isolated (candidates: residual router
+restored 632edda1, value codes hold values 6e5868cf, growth at any block count
+1fc5e8c9). KV 1.417 GB, 3.0x smaller than dense; peak 9.50 GB vs 8.72 for V10P (the
+elastic-window budget, above). `run_ruler_cuda.py --compare` prints no paired
+table here because no arm is named `dense` (the control is `dense_tiled`);
+pairs computed with its own metric functions and `_paired_bootstrap`.
 
 ## Fused codes-store decode kernel; cheaper memory gate (V24a, 2026-11-30)
 
