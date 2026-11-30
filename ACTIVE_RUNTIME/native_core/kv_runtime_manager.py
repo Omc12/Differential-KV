@@ -3230,7 +3230,19 @@ class KVRuntimeManager:
                     break
                 _expect += _blk_len(blk)
 
+        # APPEND-ONLY GROWTH OF THE NEWEST BLOCK. Every decode step appends one
+        # row to the newest block, which used to force a full repack of the
+        # whole window on every layer (granite 16k: ~6 MB and ~5 copies per
+        # layer per token). When the grown block is the LAST one and it writes
+        # through the decode ring buffer (_active_fill == its length: rows only
+        # ever appended, earlier rows untouched -- streaming_sparse_ingest's
+        # fast path), only its new rows are copied. Nothing else changes: same
+        # offsets, same packed-from-0 layout. Any other growth still repacks.
+        # DKV_DENSE_APPEND=0 restores the full repack.
+        _append = {}
         if not new_alloc:
+            _last = dense_blocks[-1]
+            _inc_ok = os.environ.get("DKV_DENSE_APPEND", "1") == "1"
             for blk in dense_blocks:
                 key = (layer_idx, blk.anchor_idx)
                 cached_entry = dense_offsets.get(key)
@@ -3240,11 +3252,19 @@ class KVRuntimeManager:
                         blk.active_k_cpu.shape[2] if getattr(blk, "active_k_cpu", None) is not None else 0
                     )
                     if cur_alen != _cached_alen:
+                        if (_inc_ok and blk is _last and blk.active_k is not None
+                                and cur_alen > _cached_alen
+                                and getattr(blk, "_active_fill", None) == cur_alen
+                                and _cached_offset + 1 + cur_alen <= self.max_dense_len):
+                            _append[key] = (_cached_offset, _cached_alen, cur_alen)
+                            continue
                         # Block grew — invalidate workspace layout, force full rewrite
                         new_alloc = True
                         # Workspace is always max_dense_len; no reallocation needed.
                         dense_start_pos_dict[layer_idx] = start_pos
                         break
+            if new_alloc:
+                _append = {}
 
         # Record the set we are about to lay out. Done AFTER the growth check
         # above (which can also force new_alloc) so the stored signature always
@@ -3300,7 +3320,17 @@ class KVRuntimeManager:
                     offset = curr_idx
                     dense_offsets[key] = (offset, 0)
 
-                if blk.dirty:
+                _inc = _append.get(key)
+                if _inc is not None:
+                    # Only the appended rows [old_len, new_len) of the newest block.
+                    _o, _a0, _a1 = _inc
+                    workspace_k[:, :, _o + 1 + _a0 : _o + 1 + _a1].copy_(
+                        blk.active_k[:, :, _a0:_a1], non_blocking=True)
+                    workspace_v[:, :, _o + 1 + _a0 : _o + 1 + _a1].copy_(
+                        blk.active_v[:, :, _a0:_a1], non_blocking=True)
+                    dense_offsets[key] = (_o, _a1)
+                    blk.dirty = False
+                elif blk.dirty:
                     workspace_k[:, :, offset : offset + 1].copy_(blk.anchor_kv[:, 0].unsqueeze(2), non_blocking=True)
                     workspace_v[:, :, offset : offset + 1].copy_(blk.anchor_kv[:, 1].unsqueeze(2), non_blocking=True)
 

@@ -120,3 +120,126 @@ def test_applies_refuses_other_stores():
     from native_core.sparse_decode.codes_attend import applies
     pool = types.SimpleNamespace(codec=types.SimpleNamespace(name="lowrank"))
     assert applies(pool) == "not the codes store"
+
+
+def test_unequal_table_halves_use_the_original_kernel():
+    # The v2 kernel reads cos/sin at half width, which is exact only when the
+    # table's two halves are equal (rotate_half tables). A table that is not
+    # must fall back to the original kernel and still match the reference.
+    from native_core.sparse_decode import codes_attend as ca
+    H, G, D, P, T = 2, 4, 128, 6, 1024
+    seq = torch.randint(1, T + 1, (P,))
+    anc = torch.arange(P) * (T + 1)
+    pool = _make_pool(P, T, H, D, seq, anc, seed=7)
+    bi = torch.arange(P, device="cuda")
+    cos, sin = _rope_tables(P * (T + 1) + 8, D)
+    cos = cos.clone()
+    sin = sin.clone()
+    cos[:, D // 2:] = torch.roll(cos[:, D // 2:], 1, dims=-1)   # halves differ
+    assert not ca._halves_ok(cos, sin)
+    q = torch.randn(1, H * G, 1, D, device="cuda")
+    out = ca.codes_fused_attend(q, pool, bi, anc.cuda(), cos, sin, None, None, 0, G, None)
+    ref = ca.reference_attend(q, pool, bi, anc.cuda(), cos, sin, None, None, 0, G, None)
+    assert (out - ref).abs().max().item() < 3e-3
+
+
+def test_int32_block_indices():
+    from native_core.sparse_decode.codes_attend import codes_fused_attend, reference_attend
+    H, G, D, P, T = 4, 2, 128, 8, 1024
+    seq = torch.randint(1, T + 1, (P,))
+    anc = torch.arange(P) * (T + 1)
+    pool = _make_pool(P, T, H, D, seq, anc, seed=9)
+    bi = torch.tensor([6, 1, 3], device="cuda", dtype=torch.int32)
+    ai = anc.cuda()[bi.long()].to(torch.int32)
+    cos, sin = _rope_tables(P * (T + 1) + 8, D)
+    q = torch.randn(1, H * G, 1, D, device="cuda")
+    out = codes_fused_attend(q, pool, bi, ai, cos, sin, None, None, 0, G, None)
+    ref = reference_attend(q, pool, bi.long(), ai.long(), cos, sin, None, None, 0, G, None)
+    assert (out - ref).abs().max().item() < 3e-3
+
+
+def _window_mgr(H, D, cap):
+    from native_core.kv_runtime_manager import KVRuntimeManager
+    m = KVRuntimeManager.__new__(KVRuntimeManager)
+    m.decode_workspace = {}
+    m.kv_heads, m.head_dim, m.max_dense_len = H, D, cap
+    m.device = torch.device("cuda")
+    m._dense_trim_warned = True
+    return m
+
+
+def test_window_append_equals_full_repack(monkeypatch):
+    # Appending decode rows to the newest block copies only the new rows; the
+    # assembled window must equal a full repack exactly, step after step.
+    from native_core.kv_runtime_manager import KVRuntimeManager
+    H, D, cap = 2, 64, 256
+    g = torch.Generator(device="cuda").manual_seed(0)
+
+    def blk(anchor, n, ring=None):
+        b = types.SimpleNamespace(anchor_idx=anchor, dirty=True)
+        b.anchor_kv = torch.randn(1, 2, H, D, device="cuda", generator=g, dtype=torch.float16)
+        if ring is None:
+            b.active_k = torch.randn(1, H, n, D, device="cuda", generator=g, dtype=torch.float16)
+            b.active_v = torch.randn(1, H, n, D, device="cuda", generator=g, dtype=torch.float16)
+        else:
+            b._rk, b._rv = ring
+            b.active_k, b.active_v = b._rk[:, :, :n], b._rv[:, :, :n]
+            b._active_fill = n
+        return b
+
+    ring = (torch.randn(1, H, 128, D, device="cuda", generator=g, dtype=torch.float16),
+            torch.randn(1, H, 128, D, device="cuda", generator=g, dtype=torch.float16))
+    blocks = [blk(0, 40), blk(41, 50), blk(92, 10, ring)]
+    inc, full = _window_mgr(H, D, cap), _window_mgr(H, D, cap)
+    for step in range(6):
+        monkeypatch.setenv("DKV_DENSE_APPEND", "1")
+        ki, vi, li = KVRuntimeManager.assemble_dense_window_kv(inc, "s", 0, blocks, torch.float16)[:3]
+        for b in blocks:
+            b.dirty = True                      # the full repack rewrites everything
+        monkeypatch.setenv("DKV_DENSE_APPEND", "0")
+        kf, vf, lf = KVRuntimeManager.assemble_dense_window_kv(full, "s", 0, blocks, torch.float16)[:3]
+        assert li == lf
+        assert torch.equal(ki[:, :, :li], kf[:, :, :lf])
+        assert torch.equal(vi[:, :, :li], vf[:, :, :lf])
+        # one decode step: append a row in place, as the ingest fast path does
+        last = blocks[-1]
+        n = last._active_fill + 1
+        last.active_k, last.active_v = last._rk[:, :, :n], last._rv[:, :, :n]
+        last._active_fill = n
+        last.dirty = True
+
+
+def test_configs_fall_back_when_a_gpu_refuses_them(monkeypatch, capsys):
+    # Tile and warp choices are discovered per GPU: a configuration this GPU
+    # refuses (shared memory, dtype support) moves on to the next, then to the
+    # original kernel, then to the torch merge -- and None when no partials
+    # kernel runs at all, so the caller can serve the step another way.
+    from native_core.sparse_decode import codes_attend as ca
+    H, G, D, P, T = 2, 4, 128, 6, 1024
+    seq = torch.randint(1, T + 1, (P,))
+    anc = torch.arange(P) * (T + 1)
+    pool = _make_pool(P, T, H, D, seq, anc, seed=11)
+    bi = torch.arange(P, device="cuda")
+    cos, sin = _rope_tables(P * (T + 1) + 8, D)
+    q = torch.randn(1, H * G, 1, D, device="cuda")
+    dk = torch.randn(1, H, 200, D, device="cuda", dtype=torch.float16)
+    dv = torch.randn(1, H, 200, D, device="cuda", dtype=torch.float16)
+    ref = ca.reference_attend(q, pool, bi, anc.cuda(), cos, sin, dk, dv, 150, G, None)
+
+    class Refuses:
+        def __getitem__(self, grid):
+            def run(*a, **k):
+                raise RuntimeError("out of resource: shared memory (simulated)")
+            return run
+
+    def go():
+        ca._CFG.clear()
+        return ca.codes_fused_attend(q, pool, bi, anc.cuda(), cos, sin, dk, dv, 150, G, None)
+
+    monkeypatch.setattr(ca, "_codes_attend_kernel_v2", Refuses())     # v2 refused -> v1
+    assert (go() - ref).abs().max().item() < 3e-3
+    monkeypatch.setattr(ca, "_merge_window_kernel", Refuses())        # merge -> torch
+    assert (go() - ref).abs().max().item() < 3e-3
+    monkeypatch.setattr(ca, "_codes_attend_kernel", Refuses())        # nothing runs
+    assert go() is None
+    ca._CFG.clear()

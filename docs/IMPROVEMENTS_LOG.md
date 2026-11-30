@@ -10,6 +10,66 @@ Tiers: **T1** offline screen on captured KV (`benchmarks/tier1_screen.py`),
 **T3** batch confirmation. Guardrails a change must not trade away: store bytes,
 reach (peak memory), decode speed, query-agnosticism, exact prefill = dense.
 
+## Codes kernel v2, no 16-bit copy where it serves, leaner decode host path (V25, 2026-11-30)
+
+Measured on one GPU (RTX 4070 SUPER, Windows); the mechanisms below are
+hardware-independent, the speeds are this card's.
+
+**Why the V24a kernel was slow.** ~20 MB per granite layer at 16 blocks is
+~0.04 ms of DRAM time; the kernel took 0.53 ms. Ablations (loads replaced by
+constants, timing only): cos/sin rows ~35-45% (every head re-read fp32 rows at
+full width), values ~25-45%, partner loads ~20%; removing every key-side load
+made it ~3x faster. Latency-bound, not bandwidth-bound. Launch-shape sweeps
+(splits x warps x stages) moved it only ~20%. The window merge was 18 small
+torch launches: 0.07 ms of GPU work, ~0.3 ms of host time per layer.
+
+| Change | Switch | Default | Evidence |
+|---|---|---|---|
+| **`_codes_attend_kernel_v2`**: rotary dims split into halves, `rot(k)_a = k_a cos - k_b sin`, `rot(k)_b = k_b cos + k_a sin`, so no partner gather of codes or scales; cos/sin read at half width (used only when the table's halves are equal, checked once per table; rotate_half tables are by construction); each code byte loaded once and split into nibbles; value scales loaded once per 32-channel group; partial RoPE as a third, unrotated term | `DKV_CODES_KERNEL` | **2** (1 = V24a kernel + torch merge) | per layer, window + current token included, wall: granite 16 blocks **0.11 vs 0.70 ms**, 64: 0.39 vs 2.05; Qwen3.5 16: 0.28 vs 0.73, 64: 0.76 vs 2.39. A 16-bit cache hit: 0.22 / 0.83 / 0.22 / 0.72. Error against the fp32 reference unchanged (old vs new within output rounding) |
+| **`_merge_window_kernel`**: block partials + window + current token in one launch, output in q's dtype; window dots follow torch's fp32-matmul setting (TF32 only where enabled and sm_80+) | same | on | 2 launches per layer instead of ~20 |
+| **No 16-bit copy where the kernel serves** (`_remat_attend_impl`: no cache lookup or store for those layers) | `DKV_CODES_NOCACHE` | **1** | end to end below; decode memory lower, peak unchanged here (peak is the exact prefill). Measured on this card only: the kernel reads ~1/4 of the bytes a hit does, so it is expected to hold where bandwidth is higher, not verified |
+| **Window append**: when the newest block grew by appends through the decode ring buffer (`_active_fill` == its length), copy only the new rows instead of repacking the whole window on every layer every step | `DKV_DENSE_APPEND` | **1** | granite 16k: ~6 MB and ~5 copies per layer per token before. `tests/test_codes_attend.py::test_window_append_equals_full_repack`: byte-identical to a full repack over 6 steps; a probe confirmed only the new row is written |
+| Window positions and gathered cos/sin rows cached on the block-run signature (first, last, length per block) instead of a Python list -> `torch.as_tensor` per layer per step | - | on | 3.6 ms/token of host time on granite (cProfile) |
+| Block indices passed to the kernels as given (int32 or int64), no `.long()` per layer | - | on | 1.1 ms/token host on granite |
+| **Kernel configurations discovered per GPU**: tile and warp choices tried in order of preference, the first this GPU compiles and launches remembered per (kernel, device, shape); a refused one moves to the next, then to the V24a kernel, then the torch merge; if no partials kernel runs the step goes to the rebuild path and the session stops trying. bf16 pools need sm_80+ for the kernel (`applies`) | - | on | Nothing sized to one card: on this card the merge's 32-row fp32 tile at head_dim 256 needs ~117 KB of shared memory (limit ~101 KB) and it settles on 16; A100/H100 keep 32. `test_configs_fall_back_when_a_gpu_refuses_them` |
+
+End to end (`context_ladder.py`, codes store, gen 128, one run each unless noted):
+
+| model, ctx | V24 state (V24a kernel, cache) | v2 + cache | v2, no cache | + window append, position cache |
+|---|---|---|---|---|
+| granite-4.2-8b, exact, 16k | 7.00 tok/s | 7.41 | 7.90 | **9.18** (V24 ladder: 7.16; no kernel 4.48) |
+| Qwen3.5-4B, exact, 32k | 6.98 | 7.25, 7.46, 7.18 | 6.35, 7.36, 7.41 | 7.47 |
+
+Qwen3.5-4B is level: 8 DKV layers, and decode there is the model's own
+delta-net fallback and 4-bit linears. granite at 24k still spills (peak 12.12
+GB is the exact prefill), decoding 7.3 tok/s spilled vs 6.69 (V24a) and 3.63
+(rebuild).
+
+Where DKV's host time went (cProfile, 10 steps, inflated ~1.5x): granite 16k
+DKV attention ~80 of 123 ms/token before these changes; the window assembly
+(11 ms), window re-rotation (~5), the kernel wrapper (9) and the current-token
+RoPE (8) were the largest DKV-owned items. CPU-GPU syncs are already ~2 per
+token (the profiler's own). Not done: folding the window rotation into the
+merge kernel, cheaper Triton launches, CUDA graphs (blocked on routing state
+living in Python, `native_core/config.py`).
+
+Decode fidelity, five models at 32k (V22b prompts, arm `codes_v25`, same stores
+as V24; Ministral spills in this harness and was not rerun):
+
+| model | KL V24 -> V25 | top-1 | dNLL |
+|---|---|---|---|
+| SmolLM3-3B | 0.0041 -> 0.0039 | 1.000 -> 1.000 | +0.001 -> +0.002 |
+| Phi-4-mini-reasoning | 0.0069 -> 0.0075 | 1.000 -> 0.986 (1 of 73 tokens) | +0.001 -> +0.008 |
+| Qwen3.5-2B | 0.0012 -> 0.0014 | 0.986 -> 0.986 | -0.000 -> +0.002 |
+| Qwen2.5-7B | 0.0362 -> 0.0363 | 0.958 -> 0.958 | +0.019 -> +0.018 |
+| granite-4.2-8b | 0.1077 -> 0.0999 | 0.960 -> 0.970 | +0.103 -> +0.095 |
+
+The panel's harness speeds are not quoted: tests ran on the same GPU during
+part of it. Re-run alone, cache vs no cache (decode_fidelity, same prompts):
+Qwen3.5-2B 15.8 vs 17.0 / 17.8 tok/s, KL paired -0.0002 [-0.0007, +0.0001];
+Qwen2.5-7B 11.6 vs 13.7 / 13.6 tok/s, KL paired -0.0001 [-0.0049, +0.0040].
+Log `paper/results/campaign/v25_fidelity.log`.
+
 ## Overnight on the current build: speed, multi-turn, fidelity (V24, 2026-11-30)
 
 Build e6ef53ea (multi-turn fix 28505c35 + fused codes kernel), defaults,

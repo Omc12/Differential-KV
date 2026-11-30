@@ -1005,9 +1005,27 @@ def _remat_attend_impl(kv_manager, sid, captured_layer_idx, current_version,
                 _dbs = (kv_manager.decode_workspace.get(sid, {})
                         .get("dense_blocks_trimmed", {})
                         .get(captured_layer_idx))
-            _pos = []
+            # Positions of the window rows. Each block's token_indices is a
+            # contiguous run, so (first, last, length) per block identifies the
+            # whole list exactly; the device tensor and the gathered cos/sin rows
+            # are cached on that signature (below) instead of rebuilding a
+            # Python list and copying it to the GPU on every layer of every step.
+            _sig = []
+            _npos = 0
             for _blk in (_dbs or []):
-                _pos.extend(getattr(_blk, "token_indices", ()) or ())
+                _ti = getattr(_blk, "token_indices", ()) or ()
+                if _ti:
+                    _sig.append((_ti[0], _ti[-1], len(_ti)))
+                    if _sig is not None and _ti[-1] - _ti[0] + 1 != len(_ti):
+                        _sig = None          # not a run: no cache key for this step
+                        break
+                    _npos += len(_ti)
+            _pos = None
+            if _sig is None:
+                _pos = []
+                for _blk in (_dbs or []):
+                    _pos.extend(getattr(_blk, "token_indices", ()) or ())
+                _npos = len(_pos)
             # Split into named conditions. As ONE boolean this reported
             # "no-positions" for six different failures, which sent three
             # debugging passes after the wrong one.
@@ -1035,9 +1053,9 @@ def _remat_attend_impl(kv_manager, sid, captured_layer_idx, current_version,
             #
             # The valid count is what positions there are. Rotate exactly those
             # rows; the mask already discards the rest.
-            _vlen = min(len(_pos), int(dense_len or 0))
+            _vlen = min(_npos, int(dense_len or 0))
             if _vlen <= 0:
-                _why_parts.append(f"vlen=0 npos={len(_pos)} dlen={dense_len} "
+                _why_parts.append(f"vlen=0 npos={_npos} dlen={dense_len} "
                                   f"nblk={len(_dbs or [])}")
             _ok = not _why_parts
             if _why_parts:
@@ -1230,13 +1248,28 @@ def _remat_attend_impl(kv_manager, sid, captured_layer_idx, current_version,
                     _rbuf = torch.empty_like(dense_k)
                     _rbuf_d[_rkey_d] = _rbuf
                 _rbuf.copy_(dense_k)
-                _dp = torch.as_tensor(_pos[:_vlen], dtype=torch.long,
-                                      device=dense_k.device)
-                _cosd = cos_all[0, _dp.clamp(max=cos_all.shape[1] - 1)].unsqueeze(0).unsqueeze(1)
-                _sind = sin_all[0, _dp.clamp(max=sin_all.shape[1] - 1)].unsqueeze(0).unsqueeze(1)
-                _rbuf[:, :, :_vlen] = _pra(dense_k[:, :, :_vlen],
-                                           _cosd.to(dense_k.dtype),
-                                           _sind.to(dense_k.dtype))
+                # Same positions on every layer of a step, and one more row per
+                # step: keyed on the block-run signature, the rotation rows are
+                # built once per window change, not per layer per step.
+                _pk = None
+                if _sig is not None:
+                    _pk = (tuple(_sig), _vlen, cos_all.data_ptr(), sin_all.data_ptr(),
+                           int(cos_all.shape[1]), dense_k.dtype, dense_k.device)
+                _pc = _wsr.get("_dense_rot_pos")
+                if _pk is not None and _pc is not None and _pc[0] == _pk:
+                    _cosd, _sind = _pc[1], _pc[2]
+                else:
+                    if _pos is None:
+                        _pos = []
+                        for _blk in (_dbs or []):
+                            _pos.extend(getattr(_blk, "token_indices", ()) or ())
+                    _dp = torch.as_tensor(_pos[:_vlen], dtype=torch.long,
+                                          device=dense_k.device)
+                    _cosd = cos_all[0, _dp.clamp(max=cos_all.shape[1] - 1)].unsqueeze(0).unsqueeze(1).to(dense_k.dtype)
+                    _sind = sin_all[0, _dp.clamp(max=sin_all.shape[1] - 1)].unsqueeze(0).unsqueeze(1).to(dense_k.dtype)
+                    if _pk is not None:
+                        _wsr["_dense_rot_pos"] = (_pk, _cosd, _sind)
+                _rbuf[:, :, :_vlen] = _pra(dense_k[:, :, :_vlen], _cosd, _sind)
                 dense_k = _rbuf
     except Exception as _why_err:                                # noqa: BLE001
         # THE ONE THAT HID EVERYTHING. This wraps the whole setup block, so any
@@ -1287,11 +1320,26 @@ def _remat_attend_impl(kv_manager, sid, captured_layer_idx, current_version,
                       and os.environ.get("DKV_DUAL_SCALE_ATTEND", "1") == "1"))
     if _fast:
         _rkey = _rkey + ("head_major",)
+    # Whether the fused codes kernel can serve this step (codes store, 4-bit,
+    # unrotated pool, the fast-attend layout).
+    _ca_ok = False
+    if _fast and cos_all is not None and not _psr():
+        from native_core.sparse_decode.codes_attend import (
+            applies as _ca_applies, codes_fused_enabled as _ca_on,
+        )
+        _ca_ok = (_ca_on() and not _ws.get("_codes_kernel_unavailable")
+                  and _ca_applies(pool) is None)
+    # DKV_CODES_NOCACHE (default 1): where the kernel serves, keep no 16-bit
+    # copy at all. Since the v2 kernel it attends straight from the 4-bit codes
+    # in 0.5x (granite) to 1.3x (Qwen3.5, 16 blocks) the time of a cache HIT,
+    # and a cache also pays a 16-bit rebuild every time routing changes -- so
+    # the cache's memory (0.8 GB at 32k on granite) bought nothing.
+    _ca_always = _ca_ok and os.environ.get("DKV_CODES_NOCACHE", "1") == "1"
     # Always LOOK UP: an entry kept earlier is reused whatever memory is now;
     # only keeping a new one depends on room. A stale entry that cannot be
     # refreshed is dropped, not left holding memory.
-    _hit = _rc.get(_rkey)
-    if _hit is None and _nostore:
+    _hit = None if _ca_always else _rc.get(_rkey)
+    if _hit is None and (_nostore or _ca_always):
         _rc.invalidate_layer(captured_layer_idx)
         # ── Codes store, nothing cached, nothing may be kept: fused kernel ──
         # The step would rebuild every routed block at 16 bits and attend it
@@ -1303,20 +1351,25 @@ def _remat_attend_impl(kv_manager, sid, captured_layer_idx, current_version,
         # 5-8.5x less attention time per layer than the rebuild it replaces
         # (codes_attend.py). Unrotated pools only: the kernel applies RoPE.
         # DKV_CODES_FUSED=0 restores the rebuild.
-        if _fast and not _psr():
+        if _ca_ok:
             from native_core.sparse_decode.codes_attend import (
-                applies as _ca_applies, codes_fused_attend as _ca_attend,
-                codes_fused_enabled as _ca_on,
+                codes_fused_attend as _ca_attend,
             )
-            if _ca_on() and _ca_applies(pool) is None and cos_all is not None:
-                _scale = getattr(pool, "dkv_attn_scale", None)
-                if _scale is None:
-                    _scale = getattr(kv_manager, "dkv_attn_scale", None)
-                out = _ca_attend(q, pool, block_indices, anchor_indices, cos_all,
-                                 sin_all, dense_k, dense_v, dense_len,
-                                 num_key_value_groups, _scale, curr_kv=curr_kv)
+            _scale = getattr(pool, "dkv_attn_scale", None)
+            if _scale is None:
+                _scale = getattr(kv_manager, "dkv_attn_scale", None)
+            out = _ca_attend(q, pool, block_indices, anchor_indices, cos_all,
+                             sin_all, dense_k, dense_v, dense_len,
+                             num_key_value_groups, _scale, curr_kv=curr_kv)
+            if out is not None:
                 _remat_advance_step(_ws, _mid, captured_layer_idx, _step)
                 return out
+            # No kernel configuration runs on this GPU: serve this step with the
+            # rebuild below (codes_attend has said why, once), and stop trying
+            # for this session, so later steps keep and reuse copies again
+            # under the memory gate.
+            _ws["_codes_kernel_unavailable"] = True
+            _ca_always = False
     # RAW on an unrotated pool -- see the rotation right after _rb below, and
     # the `raw_k` note in _gather_routed_blocks_for_kernel. On a rotated pool
     # the pool already holds post-RoPE keys and nothing rotates either way,

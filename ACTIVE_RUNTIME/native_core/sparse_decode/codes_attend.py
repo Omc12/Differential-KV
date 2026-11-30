@@ -29,15 +29,28 @@ at least as accurate. Exact fp32 dots made the kernel compute-bound (2.1 vs
 0.74 ms per layer at 16 granite blocks). tests/test_codes_attend.py checks it
 against a direct fp32 reference built from the pool's own (de)quantizers.
 
-Measured per layer, RTX 4070 SUPER, 1,024-row blocks, 1,536-row window:
+Measured per layer (wall, window + current token included), RTX 4070 SUPER,
+1,024-row blocks, 1,536-row window:
 
-    shapes                 routed  fused   rebuild + attend   cache hit
-    granite  (8x4, D128)     16    0.74         4.01            0.23 ms
-                             64    2.13        18.07            0.79
-    Qwen3.5  (4x4, D256,     16    0.68         3.34            0.23
-              RoPE on 64)    64    2.39        15.57            0.74
+    shapes                 routed  v1 + torch merge   v2 + merge kernel   cache hit
+    granite  (8x4, D128)     16        0.70               0.11             0.22 ms
+                             64        2.05               0.39             0.83
+    Qwen3.5  (4x4, D256,     16        0.73               0.28             0.22
+              RoPE on 64)    64        2.39               0.76             0.72
+    (the per-step 16-bit rebuild it replaces: 4.0 / 18.1 / 3.3 / 15.6 ms)
 
-So it replaces the per-step REBUILD (5-8.5x), never a cache hit.
+v1 was latency-bound, not bandwidth-bound (~20 MB per granite layer at 16
+blocks is ~0.04 ms of DRAM time): every head re-read fp32 cos/sin rows at full
+width, every code byte was loaded twice (its channel and its rotate_half
+partner), value scales were loaded once per channel, and the window merge was
+~18 small torch launches (0.07 ms of GPU work, ~0.3 ms of host time). v2
+(_codes_attend_kernel_v2) splits the rotary dims into halves so no partner
+gather is needed, reads cos/sin at half width, unpacks each byte once, loads
+value scales once per group; _merge_window_kernel folds partials, window and
+current token in one launch. Same arithmetic, so the same answers (old vs new
+within output rounding; error against the fp32 reference unchanged). Since v2
+beats or matches a cache hit, the caller keeps no 16-bit copy where it serves
+(dkv_attention: DKV_CODES_NOCACHE). DKV_CODES_KERNEL=1 restores v1 + torch merge.
 """
 from __future__ import annotations
 
@@ -182,6 +195,230 @@ if HAS_TRITON:
         tl.store(LO + o + gi, l_i, mask=gmask)
         tl.store(AO + (o + gi[:, None]) * D + d[None, :], acc, mask=gmask[:, None])
 
+    @triton.jit
+    def _codes_attend_kernel_v2(
+        Q, KC, KS, KZ, VC, VS, VZ, AKV, BIDX, APOS, SEQ, COS, SIN,
+        MO, LO, AO,
+        s_kc_p, s_kc_t, s_kc_h,
+        s_ks_p, s_ks_g, s_ks_h,
+        s_vc_p, s_vc_t, s_vc_h,
+        s_vs_p, s_vs_t, s_vs_h,
+        s_a_p, s_a_kv, s_a_h,
+        s_cos, s_sin,
+        scale, G, CH, NSPLIT,
+        H: tl.constexpr, D: tl.constexpr, RD: tl.constexpr, GP: tl.constexpr,
+        BT: tl.constexpr, VG: tl.constexpr, DOT_BF16: tl.constexpr,
+        HAS_PASS: tl.constexpr, SEQ_BY_POOL: tl.constexpr, KG: tl.constexpr,
+    ):
+        # Same arithmetic as _codes_attend_kernel, fewer and narrower loads.
+        # The rotary dims are handled as two halves a = [0, RD/2), b = [RD/2, RD):
+        #     rot(k)_a = k_a cos - k_b sin,   rot(k)_b = k_b cos + k_a sin
+        # which needs no partner gather of codes or scales, and reads cos/sin at
+        # half width (the caller checked the table's two halves are equal, which
+        # rotate_half tables are by construction). Each byte of codes is loaded
+        # once and split into its two nibbles; value scales are loaded once per
+        # 32-channel group and broadcast. Dims past RD (partial RoPE) are a third,
+        # unrotated term.
+        n = tl.program_id(0)
+        h = tl.program_id(1)
+        sp = tl.program_id(2)
+        p = tl.load(BIDX + n).to(tl.int64)
+        apos = tl.load(APOS + n).to(tl.int64)
+        if SEQ_BY_POOL:
+            seq = tl.load(SEQ + p).to(tl.int32)
+        else:
+            seq = tl.load(SEQ + n).to(tl.int32)
+        lo = sp * CH
+        hi = tl.minimum(seq, lo + CH)
+
+        HALF: tl.constexpr = RD // 2
+        QB: tl.constexpr = HALF // 2
+        DB: tl.constexpr = D // 2
+        NVG: tl.constexpr = D // VG
+        ia = tl.arange(0, HALF)
+        ib = ia + HALF
+        dd = tl.arange(0, D)
+        gi = tl.arange(0, GP)
+        t = tl.arange(0, BT)
+        gmask = gi < G
+        f32 = tl.float32
+
+        qrow = Q + (h * G + gi[:, None]) * D
+        qa = tl.load(qrow + ia[None, :], mask=gmask[:, None], other=0.0).to(f32)
+        qb = tl.load(qrow + ib[None, :], mask=gmask[:, None], other=0.0).to(f32)
+        if DOT_BF16:
+            qa16 = qa.to(tl.bfloat16)
+            qb16 = qb.to(tl.bfloat16)
+        else:
+            qa16 = qa.to(tl.float16)
+            qb16 = qb.to(tl.float16)
+
+        # ── anchor row ─────────────────────────────────────────────────────
+        a_base = AKV + p * s_a_p + h * s_a_h
+        aka = tl.load(a_base + ia).to(f32)
+        akb = tl.load(a_base + ib).to(f32)
+        av = tl.load(a_base + s_a_kv + dd).to(f32)
+        ca = tl.load(COS + apos * s_cos + ia).to(f32)
+        sa = tl.load(SIN + apos * s_sin + ia).to(f32)
+        s0 = (tl.sum(qa * (aka * ca - akb * sa)[None, :], axis=1)
+              + tl.sum(qb * (akb * ca + aka * sa)[None, :], axis=1))
+        if HAS_PASS:
+            pmask = dd >= RD
+            qp = tl.load(qrow + dd[None, :], mask=gmask[:, None] & pmask[None, :],
+                         other=0.0).to(f32)
+            if DOT_BF16:
+                qp16 = qp.to(tl.bfloat16)
+            else:
+                qp16 = qp.to(tl.float16)
+            akp = tl.load(a_base + dd, mask=pmask, other=0.0).to(f32)
+            s0 += tl.sum(qp * akp[None, :], axis=1)
+        first = sp == 0
+        m_i = tl.where(first, s0 * scale, float("-inf"))
+        l_i = tl.where(first, 1.0, 0.0) + tl.zeros([GP], f32)
+        acc = tl.where(first, 1.0, 0.0) * (tl.zeros([GP, D], f32) + av[None, :])
+
+        kc_base = KC + p * s_kc_p + h * s_kc_h
+        vc_base = VC + p * s_vc_p + h * s_vc_h
+        ks_base = KS + p * s_ks_p + h * s_ks_h
+        kz_base = KZ + p * s_ks_p + h * s_ks_h
+        vs_base = VS + p * s_vs_p + h * s_vs_h
+        vz_base = VZ + p * s_vs_p + h * s_vs_h
+        qbyte = tl.arange(0, QB)
+        dbyte = tl.arange(0, DB)
+        gv = tl.arange(0, NVG)
+
+        for t0 in range(lo, hi, BT):
+            j = t0 + t
+            valid = j < seq
+            jj = tl.where(valid, j, 0)
+            grp = t0 // KG                       # key group (32); BT divides it
+            kgs = ks_base + grp * s_ks_g
+            kgz = kz_base + grp * s_ks_g
+            row = kc_base + jj[:, None] * s_kc_t
+            ba = tl.load(row + qbyte[None, :]).to(tl.int32)               # [BT, QB]
+            bb = tl.load(row + QB + qbyte[None, :]).to(tl.int32)
+            ca_ = tl.reshape(tl.join(ba & 15, (ba >> 4) & 15), [BT, HALF]).to(f32)
+            cb_ = tl.reshape(tl.join(bb & 15, (bb >> 4) & 15), [BT, HALF]).to(f32)
+            ka = aka[None, :] + ca_ * tl.load(kgs + ia).to(f32)[None, :] \
+                + tl.load(kgz + ia).to(f32)[None, :]
+            kb = akb[None, :] + cb_ * tl.load(kgs + ib).to(f32)[None, :] \
+                + tl.load(kgz + ib).to(f32)[None, :]
+            pos = apos + 1 + jj
+            cs = tl.load(COS + pos[:, None] * s_cos + ia[None, :]).to(f32)  # [BT, HALF]
+            sn = tl.load(SIN + pos[:, None] * s_sin + ia[None, :]).to(f32)
+            kra = ka * cs - kb * sn
+            krb = kb * cs + ka * sn
+            if DOT_BF16:
+                s = (tl.dot(qa16, tl.trans(kra.to(tl.bfloat16)))
+                     + tl.dot(qb16, tl.trans(krb.to(tl.bfloat16))))
+            else:
+                s = (tl.dot(qa16, tl.trans(kra.to(tl.float16)))
+                     + tl.dot(qb16, tl.trans(krb.to(tl.float16))))
+            if HAS_PASS:
+                bp = tl.load(row + dbyte[None, :]).to(tl.int32)           # [BT, DB]
+                cp_ = tl.reshape(tl.join(bp & 15, (bp >> 4) & 15), [BT, D]).to(f32)
+                kp = akp[None, :] + cp_ * tl.load(kgs + dd).to(f32)[None, :] \
+                    + tl.load(kgz + dd).to(f32)[None, :]
+                kp = tl.where(pmask[None, :], kp, 0.0)
+                if DOT_BF16:
+                    s += tl.dot(qp16, tl.trans(kp.to(tl.bfloat16)))
+                else:
+                    s += tl.dot(qp16, tl.trans(kp.to(tl.float16)))
+            s = s * scale
+            s = tl.where(valid[None, :], s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.exp(m_i - m_new)
+            pe = tl.exp(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(pe, axis=1)
+
+            vb = tl.load(vc_base + jj[:, None] * s_vc_t + dbyte[None, :]).to(tl.int32)
+            vcode = tl.reshape(tl.join(vb & 15, (vb >> 4) & 15), [BT, D]).to(f32)
+            vsr = tl.load(vs_base + jj[:, None] * s_vs_t + gv[None, :]).to(f32)  # [BT, NVG]
+            vzr = tl.load(vz_base + jj[:, None] * s_vs_t + gv[None, :]).to(f32)
+            vs = tl.reshape(tl.broadcast_to(vsr[:, :, None], [BT, NVG, VG]), [BT, D])
+            vz = tl.reshape(tl.broadcast_to(vzr[:, :, None], [BT, NVG, VG]), [BT, D])
+            v = tl.where(valid[:, None], vcode * vs + vz, 0.0)               # [BT, D]
+            if DOT_BF16:
+                pv = tl.dot(pe.to(tl.bfloat16), v.to(tl.bfloat16))
+            else:
+                pv = tl.dot(pe.to(tl.float16), v.to(tl.float16))
+            acc = acc * alpha[:, None] + pv
+            m_i = m_new
+
+        o = ((n * NSPLIT + sp) * H + h) * G
+        tl.store(MO + o + gi, m_i, mask=gmask)
+        tl.store(LO + o + gi, l_i, mask=gmask)
+        tl.store(AO + (o + gi[:, None]) * D + dd[None, :], acc, mask=gmask[:, None])
+
+    @triton.jit
+    def _merge_window_kernel(
+        Q, MO, LO, AO, DK, DV, CK, CV, OUT,
+        s_dk_h, s_dk_t, s_dv_h, s_dv_t, s_ck_h, s_cv_h,
+        scale, G, NS, L,
+        H: tl.constexpr, D: tl.constexpr, GP: tl.constexpr, BL: tl.constexpr,
+        HAS_WIN: tl.constexpr, HAS_CURR: tl.constexpr, PREC: tl.constexpr,
+    ):
+        # One program per KV head: fold the block partials (m, l, acc) together,
+        # attend the exact window rows and the current token, normalise, and
+        # write the output in the query's dtype. Replaces ~18 small torch ops.
+        # The window dots run fp32; PREC follows torch's own matmul setting
+        # ("tf32" when torch.backends.cuda.matmul.allow_tf32, which the runtime
+        # turns on by default, else "ieee"), so they round as the torch merge's
+        # fp32 bmm did.
+        h = tl.program_id(0)
+        gi = tl.arange(0, GP)
+        dd = tl.arange(0, D)
+        gmask = gi < G
+        f32 = tl.float32
+        q = tl.load(Q + (h * G + gi[:, None]) * D + dd[None, :],
+                    mask=gmask[:, None], other=0.0).to(f32)                   # [GP, D]
+        # Finite start, so an all -inf prefix never forms (-inf) - (-inf).
+        m = tl.zeros([GP], f32) - 1.0e30
+        l = tl.zeros([GP], f32)
+        acc = tl.zeros([GP, D], f32)
+        for i in range(0, NS):
+            o = (i * H + h) * G
+            mi = tl.load(MO + o + gi, mask=gmask, other=float("-inf"))
+            li = tl.load(LO + o + gi, mask=gmask, other=0.0)
+            ai = tl.load(AO + (o + gi[:, None]) * D + dd[None, :], mask=gmask[:, None],
+                         other=0.0)
+            mn = tl.maximum(m, mi)
+            al = tl.exp(m - mn)
+            be = tl.exp(mi - mn)
+            l = l * al + li * be
+            acc = acc * al[:, None] + ai * be[:, None]
+            m = mn
+        if HAS_WIN:
+            r = tl.arange(0, BL)
+            for r0 in range(0, L, BL):
+                rr = r0 + r
+                rv = rr < L
+                k = tl.load(DK + h * s_dk_h + rr[:, None] * s_dk_t + dd[None, :],
+                            mask=rv[:, None], other=0.0).to(f32)              # [BL, D]
+                s = tl.dot(q, tl.trans(k), input_precision=PREC) * scale    # [GP, BL]
+                s = tl.where(rv[None, :], s, float("-inf"))
+                mn = tl.maximum(m, tl.max(s, axis=1))
+                al = tl.exp(m - mn)
+                pe = tl.exp(s - mn[:, None])
+                v = tl.load(DV + h * s_dv_h + rr[:, None] * s_dv_t + dd[None, :],
+                            mask=rv[:, None], other=0.0).to(f32)
+                l = l * al + tl.sum(pe, axis=1)
+                acc = acc * al[:, None] + tl.dot(pe, v, input_precision=PREC)
+                m = mn
+        if HAS_CURR:
+            ck = tl.load(CK + h * s_ck_h + dd).to(f32)
+            cv = tl.load(CV + h * s_cv_h + dd).to(f32)
+            s = tl.sum(q * ck[None, :], axis=1) * scale
+            mn = tl.maximum(m, s)
+            al = tl.exp(m - mn)
+            be = tl.exp(s - mn)
+            l = l * al + be
+            acc = acc * al[:, None] + be[:, None] * cv[None, :]
+            m = mn
+        out = acc / l[:, None]
+        tl.store(OUT + (h * G + gi[:, None]) * D + dd[None, :],
+                 out.to(OUT.dtype.element_ty), mask=gmask[:, None])
+
 
 _SM = {}
 
@@ -191,6 +428,62 @@ def _sm_count(dev) -> int:
     if i not in _SM:
         _SM[i] = torch.cuda.get_device_properties(i).multi_processor_count
     return _SM[i]
+
+
+_CAP = {}
+
+
+def _capability(dev) -> tuple:
+    i = dev.index if dev.index is not None else torch.cuda.current_device()
+    if i not in _CAP:
+        _CAP[i] = tuple(torch.cuda.get_device_capability(i))
+    return _CAP[i]
+
+
+# -- Launch configurations, discovered per GPU instead of fixed ---------------
+# Tile sizes and warp counts are tried in order of preference and the first one
+# this GPU compiles and launches is remembered per (kernel, device, shape). A
+# configuration can fail on one card and not another -- shared memory per block
+# is 64 KB on a T4, ~100 KB on consumer Ampere/Ada, 164-227 KB on A100/H100 --
+# so nothing here is sized to one card. If no configuration runs, the caller
+# falls back to the PyTorch merge, or declines the step (partials), which the
+# materialise path then serves.
+_CFG = {}
+_NONE = object()
+_CFG_WARNED = set()
+
+
+def _first_that_runs(key, configs, launch) -> bool:
+    c = _CFG.get(key)
+    if c is _NONE:
+        return False
+    if c is not None:
+        launch(c)
+        return True
+    errs = []
+    for cfg in configs:
+        try:
+            launch(cfg)
+        except Exception as e:                                   # noqa: BLE001
+            # Compile/launch-time refusals (OutOfResources, an unsupported
+            # dtype on this architecture) raise before the kernel runs, so
+            # nothing was written; try the next configuration.
+            errs.append(f"{cfg}: {type(e).__name__}: {str(e)[:160]}")
+            continue
+        _CFG[key] = cfg
+        return True
+    _CFG[key] = _NONE
+    if key[0] not in _CFG_WARNED:
+        _CFG_WARNED.add(key[0])
+        import sys as _sys
+        print(f"[DKV] codes_attend: no {key[0]} configuration runs on this GPU "
+              f"({key}); using the fallback path. Tried: " + " | ".join(errs),
+              file=_sys.stderr, flush=True)
+    return False
+
+
+def _warp_order(D: int):
+    return (4, 8) if D <= 128 else (8, 4)
 
 
 def _base_pool(pool):
@@ -223,7 +516,113 @@ def applies(pool) -> Optional[str]:
     D = int(p.head_dim)
     if D & (D - 1) or D < 16:
         return "head_dim not a power of two"
+    if akv.dtype == torch.bfloat16 and _capability(akv.device) < (8, 0):
+        return "bf16 tensor-core dots need sm_80 or newer"
     return None
+
+
+_HALVES_OK = {}
+
+
+def _halves_ok(cos: torch.Tensor, sin: torch.Tensor) -> bool:
+    """Whether the v2 kernel's half-width cos/sin read is exact for this table.
+
+    rotate_half tables are cat([f, f]) by construction (HF's rotary, partial
+    rotary included), so the two halves are equal. Checked, not assumed: once
+    per table, keyed on its storage (decode slices the session's cached table,
+    so this is one check per session). An unequal table keeps the original
+    kernel, which reads both halves.
+    """
+    RD = int(cos.shape[-1])
+    if RD % 2 or RD // 2 < 16 or (RD // 2) & (RD // 2 - 1):
+        return False
+    key = (cos.data_ptr(), sin.data_ptr(), RD, cos.stride(0))
+    ok = _HALVES_OK.get(key)
+    if ok is None:
+        h = RD // 2
+        ok = bool(torch.equal(cos[:, :h], cos[:, h:]) and torch.equal(sin[:, :h], sin[:, h:]))
+        if len(_HALVES_OK) > 256:
+            _HALVES_OK.clear()
+        _HALVES_OK[key] = ok
+    return ok
+
+
+def _splits(N: int, H: int, T: int, dev) -> int:
+    """Row splits per block: about 4 programs per SM (read from this GPU), at
+    most 8. On an RTX 4070 SUPER this was within 10% of the best split for
+    granite and Qwen3.5 shapes at 16 and 64 blocks; the rule scales with the
+    GPU's SM count rather than with any one card's numbers."""
+    target = 4 * _sm_count(dev)
+    S = 1
+    while S < 8 and N * H * S < target and (T // (2 * S)) >= 32:
+        S *= 2
+    return S
+
+
+def _launch_partials(q_g, p, bi, ai, seq, cos, sin, scale, seq_by_pool: bool):
+    """Run the block-partials kernel: v2 when the table allows it, else v1.
+
+    Returns (MO, LO, AO, S), or None when neither kernel has a configuration
+    that runs on this GPU (the caller then declines the step).
+    """
+    st = p.codec_state
+    H, G, D = q_g.shape
+    N = int(bi.numel())
+    RD = int(cos.shape[-1])
+    dev = q_g.device
+    kc, ks, kz = st["kq_codes"], st["kq_scale"], st["kq_zero"]
+    T = int(kc.shape[1])
+    S = _splits(N, H, T, dev)
+    CH = ((T + S - 1) // S + 31) // 32 * 32
+    MO = torch.empty((N * S, H, G), device=dev, dtype=torch.float32)
+    LO = torch.empty_like(MO)
+    AO = torch.empty((N * S, H, G, D), device=dev, dtype=torch.float32)
+    if N == 0:
+        return MO, LO, AO, S
+    vc, vs, vz = st["vq_codes"], st["vq_scale"], st["vq_zero"]
+    akv = p.anchors_KV
+    GP = max(16, triton.next_power_of_2(G))
+    strides = (kc.stride(0), kc.stride(1), kc.stride(2),
+               ks.stride(0), ks.stride(1), ks.stride(2),
+               vc.stride(0), vc.stride(1), vc.stride(2),
+               vs.stride(0), vs.stride(1), vs.stride(2),
+               akv.stride(0), akv.stride(1), akv.stride(2),
+               cos.stride(0), sin.stride(0))
+    dot_bf16 = akv.dtype == torch.bfloat16
+    v2 = os.environ.get("DKV_CODES_KERNEL", "2") == "2" and _halves_ok(cos, sin)
+    v1_args = {}
+
+    def launch(cfg):
+        kern, warps = cfg
+        # BT stays 32 (one key-scale group per tile; a 16-row v2 tile gave
+        # wrong results under Triton 3.6). num_stages=1: the loop's loads are
+        # gathers, and staging them only costs shared memory.
+        if kern == "v2":
+            _codes_attend_kernel_v2[(N, H, S)](
+                q_g, kc, ks, kz, vc, vs, vz, akv, bi, ai, seq, cos, sin, MO, LO, AO,
+                *strides, float(scale), G, CH, S,
+                H=H, D=D, RD=RD, GP=GP, BT=32, VG=32, KG=32,
+                DOT_BF16=dot_bf16, HAS_PASS=RD < D, SEQ_BY_POOL=seq_by_pool,
+                num_warps=warps, num_stages=1,
+            )
+        else:
+            if not v1_args:
+                v1_args["q"] = q_g.float().contiguous()
+                v1_args["seq"] = (seq[bi] if seq_by_pool else seq).to(torch.int32).contiguous()
+            _codes_attend_kernel[(N, H, S)](
+                v1_args["q"], kc, ks, kz, vc, vs, vz, akv, bi, ai, v1_args["seq"],
+                cos, sin, MO, LO, AO, *strides, float(scale), G, CH, S,
+                H=H, D=D, RD=RD, GP=GP, BT=32, VG=32, DOT_BF16=dot_bf16,
+                num_warps=warps, num_stages=1,
+            )
+
+    configs = ([("v2", w) for w in _warp_order(D)] if v2 else []) + \
+        [("v1", w) for w in _warp_order(D)]
+    key = ("partials", dev.index, H, G, D, RD, str(akv.dtype), str(q_g.dtype), v2,
+           seq_by_pool)
+    if not _first_that_runs(key, configs, launch):
+        return None
+    return MO, LO, AO, S
 
 
 def codes_block_partials(q_g: torch.Tensor, pool, block_indices: torch.Tensor,
@@ -238,45 +637,12 @@ def codes_block_partials(q_g: torch.Tensor, pool, block_indices: torch.Tensor,
     l = 0, acc = 0, which the merge weighs to nothing).
     """
     p = _base_pool(pool)
-    st = p.codec_state
-    H, G, D = q_g.shape
-    N = int(block_indices.numel())
-    RD = int(cos.shape[-1])
-    dev = q_g.device
-    kc, ks, kz = st["kq_codes"], st["kq_scale"], st["kq_zero"]
-    T = int(kc.shape[1])
-    # Enough programs to fill the card: ~4 per SM, at most 8 splits.
-    target = 4 * _sm_count(dev)
-    S = 1
-    while S < 8 and N * H * S < target and (T // (2 * S)) >= 32:
-        S *= 2
-    CH = ((T + S - 1) // S + 31) // 32 * 32
-    MO = torch.empty((N * S, H, G), device=dev, dtype=torch.float32)
-    LO = torch.empty_like(MO)
-    AO = torch.empty((N * S, H, G, D), device=dev, dtype=torch.float32)
-    if N == 0:
-        return MO, LO, AO
-    vc, vs, vz = st["vq_codes"], st["vq_scale"], st["vq_zero"]
-    akv = p.anchors_KV
-    GP = max(16, triton.next_power_of_2(G))
-    _codes_attend_kernel[(N, H, S)](
-        q_g.contiguous(), kc, ks, kz, vc, vs, vz, akv,
-        block_indices.contiguous(), anchor_indices.contiguous(), seq_lens.contiguous(),
-        cos, sin, MO, LO, AO,
-        kc.stride(0), kc.stride(1), kc.stride(2),
-        ks.stride(0), ks.stride(1), ks.stride(2),
-        vc.stride(0), vc.stride(1), vc.stride(2),
-        vs.stride(0), vs.stride(1), vs.stride(2),
-        akv.stride(0), akv.stride(1), akv.stride(2),
-        cos.stride(0), sin.stride(0),
-        float(scale), G, CH, S,
-        H=H, D=D, RD=RD, GP=GP, BT=32, VG=32,
-        DOT_BF16=(akv.dtype == torch.bfloat16),
-        # No software pipelining: the loop's loads are gathers, and staging
-        # them overflows shared memory at head_dim 256 (182 KB > 101 KB).
-        num_warps=4 if D <= 128 else 8, num_stages=1,
-    )
-    return MO, LO, AO
+    r = _launch_partials(q_g.contiguous(), p, block_indices.contiguous(),
+                         anchor_indices.contiguous(), seq_lens.contiguous(),
+                         cos, sin, scale, seq_by_pool=False)
+    if r is None:
+        raise RuntimeError("codes_attend: no kernel configuration runs on this GPU")
+    return r[0], r[1], r[2]
 
 
 def merge_with_window(MO, LO, AO, q_g, dense_k, dense_v, dense_len, scale,
@@ -319,24 +685,71 @@ def codes_fused_attend(q: torch.Tensor, pool, block_indices: torch.Tensor,
                        anchor_indices: torch.Tensor, cos_all: torch.Tensor,
                        sin_all: torch.Tensor, dense_k, dense_v, dense_len: int,
                        num_key_value_groups: int, attn_scale: Optional[float],
-                       curr_kv=None) -> torch.Tensor:
+                       curr_kv=None) -> Optional[torch.Tensor]:
     """Attention of one decode query over [routed codes blocks | window].
 
-    q [1, H_q, 1, D] (rotated, query heads kv-major) -> [1, H_q, 1, D].
+    q [1, H_q, 1, D] (rotated, query heads kv-major) -> [1, H_q, 1, D], or None
+    when no kernel configuration runs on this GPU (the caller serves the step
+    another way).
     """
     p = _base_pool(pool)
     H_q, D = q.shape[1], q.shape[-1]
     G = max(1, int(num_key_value_groups))
     H = H_q // G
     scale = attn_scale if attn_scale is not None else 1.0 / (D ** 0.5)
-    q_g = q.reshape(H, G, D).float()
     cos = cos_all.reshape(-1, cos_all.shape[-1])
     sin = sin_all.reshape(-1, sin_all.shape[-1])
-    bi = block_indices.long()
-    seq = p.seq_lens[bi].to(torch.int32)
-    MO, LO, AO = codes_block_partials(q_g, p, bi, anchor_indices.long(), seq,
-                                      cos, sin, scale)
-    out = merge_with_window(MO, LO, AO, q_g, dense_k, dense_v, dense_len, scale,
+    # Indices as given (int32 or int64): both kernels widen them on load, so no
+    # cast launch per layer.
+    bi = block_indices if block_indices.is_contiguous() else block_indices.contiguous()
+    ai = anchor_indices if anchor_indices.is_contiguous() else anchor_indices.contiguous()
+    win = bool(dense_k is not None and dense_len and dense_len > 0)
+    ck = cv = None
+    if curr_kv is not None:
+        ck, cv = curr_kv[0][0], curr_kv[1][0]                          # [H, 1, D]
+    q_g = q.reshape(H, G, D)
+    if not q_g.is_contiguous():
+        q_g = q_g.contiguous()
+    # Block partials: reads seq_lens through the block index (no host gather).
+    r = _launch_partials(q_g, p, bi, ai, p.seq_lens, cos, sin, scale, seq_by_pool=True)
+    if r is None:
+        return None
+    MO, LO, AO, S = r
+    fused_merge = (os.environ.get("DKV_CODES_KERNEL", "2") == "2"
+                   and (not win or (dense_k.stride(-1) == 1 and dense_v.stride(-1) == 1))
+                   and (ck is None or (ck.stride(-1) == 1 and cv.stride(-1) == 1)))
+    if fused_merge:
+        # One launch for partials + window + current token, output in q's dtype.
+        out = torch.empty((H, G, D), device=q.device, dtype=q.dtype)
+        GP = max(16, triton.next_power_of_2(G))
+        dk = dense_k[0] if win else MO
+        dv = dense_v[0] if win else MO
+        # The window dots follow torch's fp32-matmul setting, and TF32 exists
+        # only from sm_80; older GPUs get exact fp32 dots, as cuBLAS gives them.
+        prec = ("tf32" if torch.backends.cuda.matmul.allow_tf32
+                and _capability(q.device) >= (8, 0) else "ieee")
+
+        def launch(cfg):
+            bl, warps = cfg
+            _merge_window_kernel[(H,)](
+                q_g, MO, LO, AO, dk, dv,
+                ck if ck is not None else MO, cv if cv is not None else MO, out,
+                dk.stride(0) if win else 0, dk.stride(1) if win else 0,
+                dv.stride(0) if win else 0, dv.stride(1) if win else 0,
+                ck.stride(0) if ck is not None else 0, cv.stride(0) if cv is not None else 0,
+                float(scale), G, int(MO.shape[0]), int(dense_len) if win else 0,
+                H=H, D=D, GP=GP, BL=bl, HAS_WIN=win, HAS_CURR=ck is not None, PREC=prec,
+                num_warps=warps,
+            )
+
+        # Largest window tile first; at head_dim 256 a 32-row fp32 tile needs
+        # ~117 KB of shared memory, which some GPUs have and some do not.
+        configs = [(bl, w) for bl in (32, 16) for w in _warp_order(D)]
+        key = ("merge", q.device.index, H, G, D, str(q.dtype), str(dk.dtype), win,
+               ck is not None, prec)
+        if _first_that_runs(key, configs, launch):
+            return out.reshape(1, H_q, 1, D)
+    out = merge_with_window(MO, LO, AO, q_g.float(), dense_k, dense_v, dense_len, scale,
                             curr_kv=curr_kv)
     return out.to(q.dtype).reshape(1, H_q, 1, D)
 
