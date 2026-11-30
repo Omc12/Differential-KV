@@ -17,7 +17,7 @@ There are **two** implementations of the same concepts; which one runs depends o
 | **MLX** (this doc's focus) | **Apple Silicon** | `serving/mlx_dkv_wrapper.py` | On macOS, `DKVHFWrapper` is aliased to `MLXDKVWrapper`. Uses `MLXKVBlockManager`. |
 | **PyTorch / Triton** | Linux + CUDA | `serving/hf_dkv_wrapper.py` → `native_core/kv_runtime_manager.py` | Full SRL/chunk-graph path; Triton fused decode (`native_core/sparse_decode/triton_fused_decode.py`). |
 
-> ⚠️ **MLX is Apple-only.** There is no fast portable CPU/Windows Python sparse path. For non-Apple,
+> **MLX is Apple-only.** There is no fast portable CPU/Windows Python sparse path. For non-Apple,
 > use the PyTorch/CUDA backend or the C++ native binary in `dkv_native/`.
 
 ---
@@ -84,13 +84,6 @@ other document shapes.
 
 ## Quick start
 
-**MLX (Apple Silicon), one-shot generation:**
-```bash
-# from repo root; dkv_venv has mlx installed
-dkv_venv/bin/python paper/scripts/measure_active.py \
-    --single compressed,16384 --gen 40 --ctx 16384 --out /tmp/x.json
-```
-
 **Serve (PyTorch backend) with Open WebUI:**
 ```bash
 python -m serving.openai_compatible_api_gateway \
@@ -105,7 +98,6 @@ See **[docs/open_webui_integration.md](docs/open_webui_integration.md)** for the
 
 | script | what it measures |
 |---|---|
-| `paper/scripts/measure_active.py` | live decode tps / prefill / peak mem / KV composition (MLX) |
 | `benchmarks/niah_recall.py --bench` | single-needle recall under compression |
 | `benchmarks/relational_ab.py` | **multi-entity binding** A/B (`exact`/`sparse`/`sparse_factual`; `--natural`, `--spread`) |
 
@@ -153,8 +145,8 @@ ACTIVE_RUNTIME/
 - **Factual store:** binding works on realistic (4/4) + dense-table (4/5 value) retrieval (opt-in);
   remaining gap is verbatim emission of shared synthetic-code prefixes (a VSL in-order-emission item).
 
-See **[../HANDOFF_ACTIVE_MLX_2026-07-01.md](../HANDOFF_ACTIVE_MLX_2026-07-01.md)** for the full
-current-state writeup, benchmark numbers, and prioritized next steps.
+The current record of changes and measurements is
+**[../docs/IMPROVEMENTS_LOG.md](../docs/IMPROVEMENTS_LOG.md)**.
 
 ---
 

@@ -176,3 +176,13 @@ paper/results/diag/fidelity*/dense_*.pt
 
 # cloud campaign worker logs (benchmarks/cloud/worker.py)
 .cloud_logs/
+
+# Kept locally, not published (untracked 2026-11-30): old prototypes, paper
+# drafts and build files. paper/results/ stays public: the README and the
+# improvements log cite those stores as evidence.
+/archive/
+/ACTIVE_RUNTIME/archive/
+/paper/*
+!/paper/results/
+/docs/logs/
+*.disabled

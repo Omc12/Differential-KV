@@ -19,7 +19,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
-PY="C:/Users/USER/AppData/Local/Programs/Python/Python313/python.exe"
+PY="${PY:-python}"   # set PY to the real interpreter if python is not on PATH
 export PYTHONIOENCODING=utf-8 PYTHONUTF8=1 HF_HUB_DISABLE_SYMLINKS_WARNING=1
 
 MODEL="${MODEL:-ibm-granite/granite-4.2-8b}"

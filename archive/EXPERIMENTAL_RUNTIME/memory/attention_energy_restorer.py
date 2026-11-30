@@ -1,2 +1,0 @@
-class AttentionEnergyRestorer:
-    pass

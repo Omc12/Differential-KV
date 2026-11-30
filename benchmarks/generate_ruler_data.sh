@@ -28,9 +28,9 @@
 
 set -u
 
-WORK="${WORK:-C:/Users/USER/AppData/Local/Temp/ruler_work}"
-REPO="C:/Users/USER/Desktop/Differential KV"
-PY="C:/Users/USER/AppData/Local/Programs/Python/Python313/python.exe"
+WORK="${WORK:-${TMPDIR:-/tmp}/ruler_work}"
+REPO="${REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
+PY="${PY:-python}"   # set PY to the real interpreter if python is not on PATH
 export PATH="/c/Users/USER/AppData/Local/Programs/Python/Python313:$PATH"
 export PYTHONIOENCODING=utf-8 PYTHONUTF8=1 HF_HUB_DISABLE_SYMLINKS_WARNING=1
 

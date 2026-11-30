@@ -10,6 +10,15 @@ Tiers: **T1** offline screen on captured KV (`benchmarks/tier1_screen.py`),
 **T3** batch confirmation. Guardrails a change must not trade away: store bytes,
 reach (peak memory), decode speed, query-agnosticism, exact prefill = dense.
 
+## Release v1.3.0 and repository tidy (2026-11-30)
+
+| Change | Evidence |
+|---|---|
+| Version 1.3.0 (`dkv/version.py`, `pyproject.toml`, `setup.py`, `CITATION.cff`); notes in `docs/RELEASE_NOTES_v1.3.0.md` | - |
+| No longer tracked, kept locally and in history: `archive/`, `ACTIVE_RUNTIME/archive/`, `paper/` except `paper/results/`, `.vscode/`, `docs/logs/`, one disabled campaign script (2,905 files) | nothing outside them referenced them (git grep) |
+| README: CUDA quickstart first, emoji removed from headings, broken `BUILD.md` link fixed, V25 decode speed; `docs/README.md` rewritten as a current/historical index | every relative link in both READMEs resolves |
+| Shell scripts read `PY`, `REPO`, `WORK` from the environment instead of this machine's paths | `bash -n` on each |
+
 ## Memory-gate headroom is a share of the card, not fixed GB (V25b, 2026-11-30)
 
 The two memory gates reserved a fixed amount for a step's transients: 2.5 GB for

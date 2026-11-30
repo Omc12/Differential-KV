@@ -1,30 +1,37 @@
-# Differential-KV Documentation Index
+# Differential-KV documentation
 
-Welcome to the **Differential-KV (`dkv`)** documentation repository. Below is the organized directory of technical documentation, architectural specifications, and hardware audit reports.
+Start with these:
 
-- [BUILD.md](BUILD.md) — Comprehensive compilation and build instructions for macOS & Linux/CUDA.
+- [IMPROVEMENTS_LOG.md](IMPROVEMENTS_LOG.md): every change to the store, decode
+  and prefill, the switch that controls it, and what each test measured. Newest
+  first. This is the current record.
+- [BUILD.md](BUILD.md): build and install.
+- [vllm_integration.md](vllm_integration.md): the vLLM attention backend
+  (`integrations/vllm/`).
+- [CLOUD_CAMPAIGN.md](CLOUD_CAMPAIGN.md): the multi-GPU benchmark campaign
+  (`benchmarks/cloud/`).
+- [RESULTS_AUDIT_2026-10-21.md](RESULTS_AUDIT_2026-10-21.md): which stored
+  results are valid and which were superseded.
+- [upstream/torch-sdpa-expanded-kv.md](upstream/torch-sdpa-expanded-kv.md): a
+  PyTorch SDPA bug found during this work.
 
----
+## Historical records
 
-## 🏛️ Architecture & Handoff Specifications (`docs/architecture/`)
+The documents below describe earlier states of the runtime. Several cover the
+MLX and native C++ paths, which have not been kept up to date with the CUDA
+runtime. Where they disagree with the improvements log, the log is current.
 
-- [SRL_ROUTER_ARCHITECTURE_REFERENCE.md](architecture/SRL_ROUTER_ARCHITECTURE_REFERENCE.md) — Two-level gating, chunk descriptors, and semantic query routing reference.
-- [CUDA_DECODE_NEEDLE_FIDELITY_HANDOFF.md](architecture/CUDA_DECODE_NEEDLE_FIDELITY_HANDOFF.md) — Needle recall fidelity, fused decode attention, and CUDA parity handoff document.
-- [NATIVE_LEGO_PORT_PLAN.md](architecture/NATIVE_LEGO_PORT_PLAN.md) — Native C++ engine porting and module migration roadmap.
+Architecture (`architecture/`):
 
----
+- [SRL_ROUTER_ARCHITECTURE_REFERENCE.md](architecture/SRL_ROUTER_ARCHITECTURE_REFERENCE.md): two-level gating, chunk descriptors and query routing.
+- [CUDA_DECODE_NEEDLE_FIDELITY_HANDOFF.md](architecture/CUDA_DECODE_NEEDLE_FIDELITY_HANDOFF.md): needle-recall fidelity and CUDA parity.
+- [NATIVE_LEGO_PORT_PLAN.md](architecture/NATIVE_LEGO_PORT_PLAN.md): native C++ port plan.
 
-## 📊 Audits & Performance Reports (`docs/audits_and_reports/`)
+Audits and reports (`audits_and_reports/`):
 
-- [CUDA_TRITON_AUDIT.md](audits_and_reports/CUDA_TRITON_AUDIT.md) — Authoritative CUDA/Triton kernel audit, kernel correctness certification, and F1 residual alignment findings.
-- [CUDA_VRAM_PERF_FINDINGS_2026-07-17.md](audits_and_reports/CUDA_VRAM_PERF_FINDINGS_2026-07-17.md) — Detailed VRAM footprint analysis and memory scaling profiles under extreme context windows.
-- [CUDA_VS_MLX_PERFORMANCE_AUDIT_2026-07-15.md](audits_and_reports/CUDA_VS_MLX_PERFORMANCE_AUDIT_2026-07-15.md) — Comparative benchmark audit comparing Apple Silicon (MLX) vs NVIDIA (CUDA) execution engines.
-- [CUDA_VS_MLX_TRACE_DIFF.md](audits_and_reports/CUDA_VS_MLX_TRACE_DIFF.md) — Trace-level execution difference breakdown between Metal and CUDA backends.
-- [RELATIONAL_BINDING_REPORT.md](audits_and_reports/RELATIONAL_BINDING_REPORT.md) — Investigation report on relational binding retention and multi-needle recall.
-
----
-
-## 📜 Development & Session Logs (`docs/logs/`)
-
-- [ANTIGRAVITY_LOG_2026-07.md](logs/ANTIGRAVITY_LOG_2026-07.md) — Development trajectory, milestone logs, and system changelogs.
-
+- [CUDA_TRITON_AUDIT.md](audits_and_reports/CUDA_TRITON_AUDIT.md): CUDA/Triton kernel audit.
+- [CUDA_VRAM_PERF_FINDINGS_2026-07-17.md](audits_and_reports/CUDA_VRAM_PERF_FINDINGS_2026-07-17.md): July VRAM findings; its items are landed or superseded.
+- [CUDA_VS_MLX_PERFORMANCE_AUDIT_2026-07-15.md](audits_and_reports/CUDA_VS_MLX_PERFORMANCE_AUDIT_2026-07-15.md): MLX vs CUDA performance, July.
+- [CUDA_VS_MLX_TRACE_DIFF.md](audits_and_reports/CUDA_VS_MLX_TRACE_DIFF.md): MLX vs CUDA trace differences.
+- [RELATIONAL_BINDING_REPORT.md](audits_and_reports/RELATIONAL_BINDING_REPORT.md): relational binding and multi-needle recall.
+- The remaining files in `audits_and_reports/` are dated investigation notes.

@@ -5,7 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
-## [Unreleased]
+## [1.3.0] — 2026-11-30
+
+Summary: [docs/RELEASE_NOTES_v1.3.0.md](docs/RELEASE_NOTES_v1.3.0.md). Every
+change since 2026-08-31 is recorded in
+[docs/IMPROVEMENTS_LOG.md](docs/IMPROVEMENTS_LOG.md); the entries below are the
+ones recorded here on 2026-08-30 and 08-31.
 
 ### Fixed
 

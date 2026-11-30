@@ -2,7 +2,7 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21539110.svg)](https://doi.org/10.5281/zenodo.21539110)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20WSL2-lightgrey.svg)](BUILD.md)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20WSL2-lightgrey.svg)](docs/BUILD.md)
 [![Backend](https://img.shields.io/badge/Backend-PyTorch%20%2B%20Triton%20(CUDA)%20%7C%20vLLM-blueviolet.svg)](ACTIVE_RUNTIME/README.md)
 
 **Differential-KV (DKV)** keeps a long prompt's KV cache in compressed blocks and,
@@ -27,14 +27,14 @@ Paper: https://doi.org/10.5281/zenodo.21539110
 
 ---
 
-## 📌 Core Architecture & Paper Overview
+## Core Architecture & Paper Overview
 
 The Key-Value (KV) cache is the primary memory bottleneck in long-context LLM inference: its memory footprint scales linearly $O(L)$ with sequence length $L$, causing commodity hardware to run out of memory (OOM) during prefill or generation long before model weights exhaust VRAM.
 
 Differential-KV partitions the KV cache into fixed blocks (1,024 tokens by default on CUDA) and keeps, per block:
 
 1. **Anchor Token ($a_k, a_v$):** The first token in the block, preserved in exact precision.
-2. **The block's other rows, in a codec** (`DKV_STORE`, see [Pluggable KV codecs](#-pluggable-kv-codecs)):
+2. **The block's other rows, in a codec** (`DKV_STORE`, see [Pluggable KV codecs](#pluggable-kv-codecs)):
    * **`codes` (default):** KIVI's layout, 4-bit. Keys are quantized per channel over 32-token groups, as deltas from the anchor (a per-channel range does not change under that shift). Values are quantized per token over 32-channel groups, as they are.
    * **`lowrank` (opt-in, `DKV_LOWRANK=1`):** a joint $K \mid V$ truncated SVD of the anchor-relative deltas plus **exact residual rows** for the tokens the factor reconstructs worst (whole digit/name runs kept together). About a third of the codes store's bytes, at clearly lower quality (table below).
 3. **Bounded Dense Recency Window:** the most recent tokens, uncompressed.
@@ -46,32 +46,31 @@ Differential-KV partitions the KV cache into fixed blocks (1,024 tokens by defau
 
 ---
 
-## 🚀 Quickstart
+## Quickstart
 
-### macOS / Apple Silicon (MLX)
+### Linux / Windows (CUDA)
 ```bash
-# 1. Clone repository with submodules
-git clone --recurse-submodules https://github.com/Omc12/Differential-KV.git
+git clone https://github.com/Omc12/Differential-KV.git
 cd Differential-KV
 
-# 2. Setup virtual environment and dependencies
+# Virtual environment and dependencies (PyTorch, transformers)
 make setup
+# Triton for the GPU kernels: `triton` on Linux, `triton-windows` on Windows
+dkv_venv/bin/pip install triton
 
-# 3. Launch interactive DKV Chat CLI (downloads default model Qwen/Qwen2.5-1.5B-Instruct on first run)
+# Interactive chat; picks CUDA when it is available
+# (default model Qwen/Qwen2.5-1.5B-Instruct, downloaded on first run)
 make chat
-
-# Or specify a custom model:
-make chat MODEL=Qwen/Qwen2.5-0.5B-Instruct
+make chat MODEL=Qwen/Qwen3.5-4B
 ```
+Install a CUDA build of PyTorch first if `make setup` picked a CPU one; see
+[docs/BUILD.md](docs/BUILD.md). The vLLM backend installs separately from
+[integrations/vllm/](integrations/vllm/).
 
-### Linux / CUDA
-```bash
-# 1. Setup python virtual environment
-make setup
-
-# 2. Build CUDA native extensions or Triton kernel paths
-# See BUILD.md for detailed instructions on cuSOLVER/cuBLAS & Triton requirements
-```
+### macOS / Apple Silicon (MLX, earlier work, not kept current)
+The same `make setup` and `make chat` run the MLX runtime on Apple Silicon.
+Its numbers in this README are labelled; it does not have the CUDA runtime's
+current store, router or kernels.
 
 ### Useful Commands (`Makefile`)
 | Command | Description |
@@ -120,7 +119,7 @@ make setup
 
 ---
 
-## 🖥️ CLI Commands & Operating Modes
+## CLI Commands & Operating Modes
 
 The Differential-KV terminal interface (`ACTIVE_RUNTIME/serving/cli.py`) supports two primary operational modes: **Direct Execution Mode** and **Client-Server Mode**.
 
@@ -203,7 +202,7 @@ Two things worth knowing before choosing:
 
 ---
 
-## 🔬 Core Innovations: Content-Aware Selection & 4-Bit Quantized Residuals
+## Core Innovations: Content-Aware Selection & 4-Bit Quantized Residuals
 
 ### 1. Content-Aware / Rarity-Aware Residual Selection
 > **Architecture Note**: Content-Aware Residual Selection operates on **prompt ingest during block compression**, completely independent from runtime Context-Aware Decoding (CAD) contrastive logits.
@@ -264,7 +263,7 @@ available and is the right dial to reach for first if VRAM regresses at 32k+.
 
 ---
 
-## 🔌 Pluggable KV codecs
+## Pluggable KV codecs
 
 DKV's runtime (routing, the paged pool, tiered offload, prefill tiling, decode)
 is independent of how a compressed block's K and V are encoded. That encoding
@@ -311,7 +310,7 @@ control, such as a cheap single-row key decode for the router, subclass
 everything exactly: run it as an arm to tell whether a gap to dense comes from
 the store or from the rest of the pipeline.
 
-## ⚙️ Key Environment Knobs
+## Key Environment Knobs
 
 Differential-KV runtime behaviors can be fine-tuned using environment variables:
 
@@ -346,7 +345,7 @@ Differential-KV runtime behaviors can be fine-tuned using environment variables:
 
 ---
 
-## 🏗️ Dual-Engine Architecture
+## Dual-Engine Architecture
 
 | Feature | `ACTIVE_RUNTIME/` (Python Overlay) | `dkv_native/` (C++ Engine) |
 |---|---|---|
@@ -358,7 +357,7 @@ Differential-KV runtime behaviors can be fine-tuned using environment variables:
 
 ---
 
-## 📊 Current Results (CUDA, 2026-11)
+## Current Results (CUDA, 2026-11)
 
 One RTX 4070 SUPER (12.9 GB), Windows 11, `transformers` 5.14.1, `torch` 2.11,
 nf4 weights, 32k-token RULER prompts. Every row is paired against dense and
@@ -398,10 +397,13 @@ Reading it:
   spill past 12.9 GB at 32k (`DKV_STREAMING_COMPRESS=1` fits them); their
   speeds above are host-memory bound.
 * The fused 4-bit decode kernel (2026-11-30) serves the layers that cannot
-  keep a cached copy of their routed blocks. End to end on granite at 16k
-  (exact, fits the card): 7.2 tok/s with it, 4.5 without, same answers to
-  within KL +0.001. Where every layer can cache (Qwen3.5-4B at 131k) it never
-  runs and speed is unchanged.
+  keep a cached copy of their routed blocks, and since V25 it replaces that
+  16-bit copy wherever it runs (it reads 4-bit codes faster than the copy
+  reads 16 bits). End to end on granite at 16k (exact, fits the card): 9.2
+  tok/s, against 7.0-7.2 with its first version and 4.5 without it, same
+  answers to within noise. Qwen3.5-4B is level: most of its decode time is the
+  model's own linear-attention layers. Speeds are from one RTX 4070 SUPER;
+  kernel tile sizes are chosen per GPU at first use, not tuned to this card.
 * The gemma-4 models are left out: their DKV arms are not yet comparable.
 
 **RULER 32k** (`benchmarks/run_ruler_cuda.py`, official generators; one item
@@ -452,7 +454,7 @@ these runs were lost (written to `/tmp`) and the gate now saves them under
 low-rank store is well below KIVI-4 on quality; MLX and the C++ engine trail the
 CUDA runtime.
 
-## 📊 Earlier Measurements (MLX and the low-rank store)
+## Earlier Measurements (MLX and the low-rank store)
 
 Results in this section predate the codes default and, unless labelled CUDA,
 were measured on the MLX runtime: a single **Apple M3 with 8.6 GB unified memory**, evaluating **Qwen2.5-1.5B-Instruct (int4)** using rank $r=32$, residual budget $R=128$, micro-block size $B_s=256$, top-$K=16$, and residual-key router (raw logs preserved in `benchmarks/results/results_latest.json`). They are kept as a record, not as current claims.
@@ -543,7 +545,7 @@ un-rotated (the preset ladder above); `low` keeps the rotated pool for the speed
 | | MLX Dense Baseline | **820.98s** | **20.2** | 3.23 GB | **Yes** |
 | | PyTorch Dense Baseline | *OOM* | *OOM* | *OOM* (8.58 GB) | *OOM* |
 
-> 💡 **Key Benchmark Takeaways:**
+> **Key Benchmark Takeaways:**
 > - **Prefill Crossover at 64k:** At extreme context ($64\text{k}$), DKV prefilling beats MLX Dense prefilling by **$1.72\times$** (477.1s vs 821.0s), demonstrating sub-quadratic scaling ($O(L \cdot K)$).
 > - **Baseline Differentiation:** Standard PyTorch Dense (`AutoModelForCausalLM`) suffers an Out-Of-Memory (OOM) failure at $\ge 16\text{k}$ context on an 8.6 GB memory host, whereas MLX unified memory optimization enables MLX Dense to complete 64k.
 > - **Needle Recall & Heuristic-Protection Transparency:**
@@ -621,13 +623,13 @@ Evaluated on **Qwen2.5-1.5B-Instruct (int4)** under up to $32,768$ context lengt
 | | `trec` | Accuracy | **2.56%** |
 | | `triviaqa` | F1 Score | **0.13%** |
 
-> 💡 **Routing & Pruning Insight (`DKV_TOPK_BLOCKS=16`):**
+> **Routing & Pruning Insight (`DKV_TOPK_BLOCKS=16`):**
 > - **High-Efficiency Pruning Trade-off:** The default benchmark setting (`DKV_TOPK_BLOCKS=16`) routes only 16 micro-blocks ($16 \times 256 = 4,096$ tokens) per decode step out of the full 32,768 ($32\text{k}$) context window, pruning **87.5%** of sequence blocks to achieve $>30$ tok/s decode speed on unified memory.
 > - **Multi-Hop Retrieval Scaling:** For complex multi-document reasoning tasks (such as `2wikimultihopqa`, `hotpotqa`, and `musique`) where evidence is scattered across multiple distant passages, increasing the candidate budget to `DKV_TOPK_BLOCKS=32` or `64` ($8\text{k}$–$16\text{k}$ attended tokens) expands evidence gathering and further boosts multi-hop recall.
 
 ---
 
-## ⚡ Advanced Systems Features & Safeguards
+## Advanced Systems Features & Safeguards
 
 ### 1. Algorithmic Rank-Boosting
 - **Early-Layer Boosting:** Boosts SVD rank by up to $2\times$ in the first 15% of network layers to safeguard syntactic representations (`DKV_EARLY_LAYER_RANK_BOOST=1`).
@@ -661,7 +663,7 @@ it silently.
 
 ---
 
-## 🧪 Testing & Verification
+## Testing & Verification
 
 Execute test suites from repository root using `dkv_venv`:
 
@@ -712,7 +714,7 @@ python colab/synthesis_power.py --compare dkv.json dense.json
 
 ---
 
-## 📖 Citation & References
+## Citation & References
 
 If you use Differential-KV in your research or project, please cite:
 
@@ -732,11 +734,11 @@ If you use Differential-KV in your research or project, please cite:
 
 Persistent DOI: https://doi.org/10.5281/zenodo.21539110
 
-For build instructions and native compilation details, see **[BUILD.md](BUILD.md)**.
+For build instructions and native compilation details, see **[BUILD.md](docs/BUILD.md)**.
 
 ---
 
-## ⚖️ License
+## License
 
 Differential-KV is released under the **MIT License** — see [LICENSE](LICENSE).
 
