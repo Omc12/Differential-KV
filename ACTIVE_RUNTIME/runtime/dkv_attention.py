@@ -765,7 +765,8 @@ def _remat_fits(pool, block_indices) -> bool:
     Entry size = routed blocks x (1 + block span) x kv heads x head dim x K and V
     x element size. Fits when ALLOCATED memory plus the entry stays under the
     spill line the ceiling measurements use (94% of the card) less
-    DKV_REMAT_RESERVE_GB (default 2.5) of headroom for the step's transients.
+    a headroom for the step's transients: 19.5% of the card (2.5 GB on a 12.9 GB
+    card), or DKV_REMAT_RESERVE_GB in absolute GB (card_reserve_bytes).
     Allocated, not the driver's free figure: the caching allocator holds
     reserved-but-unused memory that the driver reports as taken, which made the
     first version of this refuse at 1.3 GB "free" with GBs actually available.
@@ -779,12 +780,15 @@ def _remat_fits(pool, block_indices) -> bool:
         H, D = int(pool.num_kv_heads), int(pool.head_dim)
         need = n * S * H * D * 2 * torch.finfo(pool.dtype).bits // 8
         total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-        reserve = float(os.environ.get("DKV_REMAT_RESERVE_GB", "2.5")) * 1e9
+        from native_core.streaming_sparse_ingest import card_reserve_bytes
+        # 2.5 GB on the 12.878 GB card -> 0.195 of the card (see below).
+        reserve = card_reserve_bytes(total, "DKV_REMAT_RESERVE_GB",
+                                     "DKV_REMAT_RESERVE_FRAC", 0.195)
         # What spills is RESERVED memory. The allocator usually already holds
         # free reserved blocks (prefill transients), so the entry plus a step's
         # transient headroom can come from them; reserved only grows when
         # allocated + entry + headroom exceeds it. Budget whichever is larger.
-        # Headroom 2.5 GB: with 1.0 GB a granite 16k step's transients (GQA-
+        # Headroom 2.5 GB (12.9 GB card): with 1.0 GB a granite 16k step's transients (GQA-
         # expanded K/V for SDPA among them) pushed reserved past the card, and
         # with 1.5 GB granite hybrid streaming at 65k reached 12.17 GB reserved
         # (spill line 12.11); 2.5 GB: 11.70, ok, 383 s vs 478 s.
@@ -921,7 +925,7 @@ def _remat_attend_impl(kv_manager, sid, captured_layer_idx, current_version,
         # MEMORY-SIZED CACHE. Streaming turns the cache off because at length a
         # cache of every layer's rebuilt blocks costs memory the store needs.
         # Keep this layer's entry only while free memory stays above a reserve
-        # (DKV_REMAT_RESERVE_GB, default 2.5, plus 6% of the card -- the spill
+        # (19.5% of the card, 2.5 GB on 12.9 GB, plus 6% -- the spill
         # line): rebuilding is then paid once per refresh interval instead of
         # every step where memory allows, and never at the cost of reach.
         _nostore = not _remat_fits(pool, block_indices)

@@ -32,7 +32,8 @@ do. Each track answers one of them:
 DKV ON A BIG CARD IS NOT THE SAME CONFIGURATION UNLESS IT IS TOLD TO BE
 ------------------------------------------------------------------------
 DKV_STREAM_ELASTIC keeps history exact while allocated memory plus
-DKV_STREAM_ELASTIC_RESERVE_GB (default 3.5) stays under 94% of the card
+the elastic reserve (3.5 GB on the 12.878 GB card; 27.2% of any card by default
+since 2026-11-30) stays under 94% of the card
 (native_core/streaming_sparse_ingest._elastic_room). On an 80 GB card that
 holds nearly everything exact, so "DKV" there would measure something close to
 dense. The `card12` profiles set the reserve so the line falls exactly where it

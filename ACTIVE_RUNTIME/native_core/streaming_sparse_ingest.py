@@ -609,10 +609,51 @@ class StreamingKVBlock:
         )
 _original_is_compression_eligible = StreamingKVBlock.is_compression_eligible
 
+def card_reserve_bytes(total: int, gb_var: str, frac_var: str, frac_default: float) -> float:
+    """Transient headroom for a memory gate, as a share of THIS card.
+
+    The headroom covers a step's transients (GQA-expanded K/V, a chunk's
+    attention, a compression batch). Those grow with context length, and the
+    longest context a card can reach grows with the card, so at the limit --
+    the only place a gate decides anything -- the transient scales with the
+    card, not with one fixed number of GB. A fixed 3.5 GB is 44% of an 8 GB
+    card and 4% of an 80 GB one, where a 400k-token granite chunk's expanded
+    K/V alone is ~6.5 GB per layer.
+
+    Default: frac_default x total memory. The fractions were set from spill
+    measurements on a 12.9 GB card (2.5 and 3.5 GB there) and rounded up, so
+    that card keeps the headroom it was validated with; on other sizes they are
+    a proportional rule, not a measurement. <gb_var> (absolute GB) still wins
+    when set -- the cloud campaign's card12 profiles use it to place the line
+    where a 12.9 GB card had it -- and <frac_var> overrides the fraction.
+    """
+    v = os.environ.get(gb_var)
+    if v:
+        try:
+            return float(v) * 1e9
+        except ValueError:
+            pass
+    try:
+        f = float(os.environ.get(frac_var, frac_default))
+    except ValueError:
+        f = frac_default
+    return min(0.9, max(0.0, f)) * float(total)
+
+
+# 3.5 GB on the 12.878 GB card (2.0 spilled at 65k on granite) -> 0.272.
+ELASTIC_RESERVE_FRAC = 0.272
+
+
+def _elastic_reserve(total: int) -> float:
+    return card_reserve_bytes(total, "DKV_STREAM_ELASTIC_RESERVE_GB",
+                              "DKV_STREAM_ELASTIC_RESERVE_FRAC", ELASTIC_RESERVE_FRAC)
+
+
 def _elastic_room() -> bool:
     """DKV_STREAM_ELASTIC: is there memory to keep history exact this chunk?
 
-    True while allocated memory plus DKV_STREAM_ELASTIC_RESERVE_GB (default 3.5; 2.0 spilled at 65k on granite)
+    True while allocated memory plus the elastic reserve (_elastic_reserve:
+    27.2% of the card, 3.5 GB on a 12.9 GB card; 2.0 GB there spilled at 65k on granite)
     stays under 94% of the card -- the spill line the ceiling measurements use --
     AND reserved memory does too. The first version read allocated only and at
     65k on granite let reserved reach 16.5 GB on a 12.9 GB card (Windows pages
@@ -626,7 +667,7 @@ def _elastic_room() -> bool:
         if not _t.cuda.is_available():
             return False
         total = _t.cuda.get_device_properties(_t.cuda.current_device()).total_memory
-        reserve = float(os.environ.get("DKV_STREAM_ELASTIC_RESERVE_GB", "3.5")) * 1e9
+        reserve = _elastic_reserve(total)
         line = 0.94 * total
         if _t.cuda.memory_allocated() + reserve >= line:
             return False
@@ -657,7 +698,7 @@ def record_exact_budget_at_load() -> int:
     """Fix the card-derived exact-history budget, once, right after model load.
 
     budget = (94% of the card - memory reserved now (weights, pool) -
-    DKV_STREAM_ELASTIC_RESERVE_GB (3.5, the headroom the memory policy used for
+    the elastic reserve (_elastic_reserve; 3.5 GB on a 12.9 GB card, the headroom the memory policy used for
     compression transients and the chunk's attention)) x (1 - DKV_STREAM_AUTO_SLACK).
     Read ONCE, so the window does not move with co-resident load or with what
     earlier requests left in the allocator; it still differs between card sizes.
@@ -678,7 +719,7 @@ def record_exact_budget_at_load() -> int:
             _AUTO_EXACT_BYTES = 0
             return 0
         total = _t.cuda.get_device_properties(_t.cuda.current_device()).total_memory
-        reserve = float(os.environ.get("DKV_STREAM_ELASTIC_RESERVE_GB", "3.5")) * 1e9
+        reserve = _elastic_reserve(total)
         try:
             slack = min(0.95, max(0.0, float(os.environ.get("DKV_STREAM_AUTO_SLACK", "0.40"))))
         except ValueError:
@@ -2171,7 +2212,7 @@ class StreamingSparseIngestManager:
 
         Legacy policy (=memory), described below. Compress only as far as
         memory forces: while allocated memory plus a
-        headroom (DKV_STREAM_ELASTIC_RESERVE_GB, default 3.5 -- it must cover a
+        headroom (_elastic_reserve, 27.2% of the card -- it must cover a
         compression batch's transients and the chunk's attention) stays under
         94% of the card, history stays EXACT and later chunks attend it as
         exact prefill would. Once it does not, the OLDEST eligible blocks are

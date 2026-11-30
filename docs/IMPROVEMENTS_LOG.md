@@ -10,6 +10,27 @@ Tiers: **T1** offline screen on captured KV (`benchmarks/tier1_screen.py`),
 **T3** batch confirmation. Guardrails a change must not trade away: store bytes,
 reach (peak memory), decode speed, query-agnosticism, exact prefill = dense.
 
+## Memory-gate headroom is a share of the card, not fixed GB (V25b, 2026-11-30)
+
+The two memory gates reserved a fixed amount for a step's transients: 2.5 GB for
+the decode cache fit (`_remat_fits`) and 3.5 GB for the streaming elastic window
+and its load-time exact budget (`_elastic_room`, `record_exact_budget_at_load`).
+Both were measured on the 12.878 GB card. A fixed amount is 44% of an 8 GB card
+and 4% of an 80 GB one. The transients it covers (GQA-expanded K/V, a chunk's
+attention) grow with context, and the context a card can reach grows with the
+card. So at the limit, the only place a gate decides anything, the transient
+scales with the card.
+
+| Change | Switch | Default | Evidence |
+|---|---|---|---|
+| `card_reserve_bytes` (`native_core/streaming_sparse_ingest.py`): headroom = fraction x total card memory, clamped to 0..0.9; an absolute GB setting still wins | `DKV_STREAM_ELASTIC_RESERVE_FRAC`, `DKV_REMAT_RESERVE_FRAC` (GB: `..._RESERVE_GB`) | **0.272**, **0.195** | Fractions are the 12.9 GB measurements rounded up. This card now reserves 3.503 / 2.511 GB (was 3.5 / 2.5), so it is never less safe than validated. Its exact budget is ~1.7 MB smaller (5.16 GB at load), which may move a block boundary in long streaming runs; not re-measured. `tests/test_card_reserve.py`, 4 tests |
+
+Other sizes follow a proportional rule that was not measured: there is no spill
+test on any other card. Cloud `card12` arms set the reserve in GB and are
+unchanged. A `dkv_native` row run after this date reserves ~21.8 GB on an 80 GB
+card instead of 3.5 GB (`docs/CLOUD_CAMPAIGN.md`). 40 tests pass (card reserve,
+review fixes, cloud queue, codes kernel).
+
 ## Codes kernel v2, no 16-bit copy where it serves, leaner decode host path (V25, 2026-11-30)
 
 Measured on one GPU (RTX 4070 SUPER, Windows); the mechanisms below are

@@ -79,6 +79,10 @@ reserve so that the line falls where it was on the 12.878 GB card (8.605 GB
 allocated). That reproduces the paper's method exactly, with no code change.
 `dkv_native` leaves the card's own line in place: what DKV does when it has
 memory. It is reported as its own series.
+Since 2026-11-30 the default reserve is 27.2% of the card (it was a fixed
+3.5 GB), so a `dkv_native` row run after that date leaves ~21.8 GB of
+headroom on an 80 GB card rather than 3.5 GB; the card12 arms set the reserve
+in GB and are unchanged.
 
 **All arms of a store run on the same items.** Every machine generates RULER
 data locally. Generation is deterministic: a fresh generation on the 12.9 GB box
