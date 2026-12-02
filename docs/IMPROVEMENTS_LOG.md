@@ -18,6 +18,7 @@ reach (peak memory), decode speed, query-agnosticism, exact prefill = dense.
 | No longer tracked, kept locally and in history: `archive/`, `ACTIVE_RUNTIME/archive/`, `paper/` except `paper/results/`, `.vscode/`, `docs/logs/`, one disabled campaign script (2,905 files) | nothing outside them referenced them (git grep) |
 | README: CUDA quickstart first, emoji removed from headings, broken `BUILD.md` link fixed, V25 decode speed; `docs/README.md` rewritten as a current/historical index | every relative link in both READMEs resolves |
 | Shell scripts read `PY`, `REPO`, `WORK` from the environment instead of this machine's paths | `bash -n` on each |
+| 2026-12-02: published the 24 decode-fidelity result files the preprint reads (`paper/results/diag/v16/*.json`, `paper/results/diag/fidelity/*.meta.json`), which `**/results/**/*.json` had kept untracked | traced every file the paper's loader opens; all now tracked; no local paths in them |
 
 ## Memory-gate headroom is a share of the card, not fixed GB (V25b, 2026-11-30)
 
