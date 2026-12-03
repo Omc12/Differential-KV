@@ -19,6 +19,7 @@ reach (peak memory), decode speed, query-agnosticism, exact prefill = dense.
 | README: CUDA quickstart first, emoji removed from headings, broken `BUILD.md` link fixed, V25 decode speed; `docs/README.md` rewritten as a current/historical index | every relative link in both READMEs resolves |
 | Shell scripts read `PY`, `REPO`, `WORK` from the environment instead of this machine's paths | `bash -n` on each |
 | 2026-12-02: published the 24 decode-fidelity result files the preprint reads (`paper/results/diag/v16/*.json`, `paper/results/diag/fidelity/*.meta.json`), which `**/results/**/*.json` had kept untracked | traced every file the paper's loader opens; all now tracked; no local paths in them |
+| 2026-12-03 (V26): measured the release codes store at 64k on Qwen3.5-4B for the preprint's peak figure (`paper/results/ladder/V26_Qwen3.5-4B_codes4_64k.jsonl`), V24's settings, at `ef99413a` (runtime and harness identical to the tag). 64k is below the 98,304-token streaming threshold, so prefill was exact | fits: 10.24 GB reserved, 9.28 GB allocated (weights 3.12, kept 0.75, working 5.41), TTFT 35.0 s, 6.8 tok/s. Peak is above the preallocated 16-bit cache (8.30 GB) and KIVI-4 tiled (4.91 GB) |
 
 ## Memory-gate headroom is a share of the card, not fixed GB (V25b, 2026-11-30)
 
