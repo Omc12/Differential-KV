@@ -1,6 +1,6 @@
 # Differential-KV (DKV): Routed, Compressed KV Cache for Long-Context Inference
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21539110.svg)](https://doi.org/10.5281/zenodo.21539110)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24889785.svg)](https://doi.org/10.5281/zenodo.24889785)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20WSL2-lightgrey.svg)](docs/BUILD.md)
 [![Backend](https://img.shields.io/badge/Backend-PyTorch%20%2B%20Triton%20(CUDA)%20%7C%20vLLM-blueviolet.svg)](ACTIVE_RUNTIME/README.md)
@@ -21,7 +21,13 @@ lower quality), or any codec you write in two functions. It runs on Hugging Face
 ResearchGate: https://www.researchgate.net/publication/410864213
 
 Author: **Om Chimurkar** (Newton School of Technology, Rishihood University)  
-Paper: https://doi.org/10.5281/zenodo.21539110
+Papers:
+- **DKV: The KV Cache as a Memory System for Long-Context Decoding** (preprint,
+  December 2026; the CUDA runtime, release v1.3.0):
+  https://doi.org/10.5281/zenodo.24889785
+- **DKV: Anchor + Low-Rank Differential KV-Cache Compression for Scalable
+  Long-Context Inference** (preprint, July 2026; the earlier MLX low-rank store):
+  https://doi.org/10.5281/zenodo.21539110
 
 ***Try a demo here***: https://huggingface.co/spaces/Om1232/Differential-KV
 
@@ -716,7 +722,24 @@ python colab/synthesis_power.py --compare dkv.json dense.json
 
 ## Citation & References
 
-If you use Differential-KV in your research or project, please cite:
+If you use Differential-KV in your research or project, please cite the current
+paper:
+
+```bibtex
+@misc{chimurkar_2026_24889785,
+  author       = {Chimurkar, Om},
+  title        = {DKV: The KV Cache as a Memory System for
+                   Long-Context Decoding},
+  month        = dec,
+  year         = 2026,
+  publisher    = {Zenodo},
+  version      = {v1},
+  doi          = {10.5281/zenodo.24889785},
+  url          = {https://doi.org/10.5281/zenodo.24889785},
+}
+```
+
+The earlier low-rank store, on Apple silicon (MLX), is described in:
 
 ```bibtex
 @misc{chimurkar_2026_21539110,
@@ -732,7 +755,8 @@ If you use Differential-KV in your research or project, please cite:
 }
 ```
 
-Persistent DOI: https://doi.org/10.5281/zenodo.21539110
+Persistent DOIs: https://doi.org/10.5281/zenodo.24889785 (current),
+https://doi.org/10.5281/zenodo.21539110 (July 2026)
 
 For build instructions and native compilation details, see **[BUILD.md](docs/BUILD.md)**.
 

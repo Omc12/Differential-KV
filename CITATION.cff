@@ -21,3 +21,17 @@ doi: 10.5281/zenodo.21539110
 repository-code: https://github.com/Omc12/Differential-KV
 
 url: https://doi.org/10.5281/zenodo.21539110
+
+preferred-citation:
+  type: article
+  title: "DKV: The KV Cache as a Memory System for Long-Context Decoding"
+  authors:
+    - family-names: Chimurkar
+      given-names: Om
+      affiliation: Newton School of Technology, Rishihood University
+  year: 2026
+  month: 12
+  publisher:
+    name: Zenodo
+  doi: 10.5281/zenodo.24889785
+  url: https://doi.org/10.5281/zenodo.24889785
