@@ -124,3 +124,58 @@ def rope_qk(q: torch.Tensor, k: torch.Tensor, cos4: torch.Tensor, sin4: torch.Te
         BP=0 if rot == D else max(16, triton.next_power_of_2(D - rot)),
         OT=_TL[out_dt], num_warps=1)
     return qo, ko
+
+
+if _HAVE_TRITON:
+    @triton.jit
+    def _rope_window_kernel(X, O, C, S, H, L, D, ROT, VLEN,
+                            sx_b, sx_h, sx_l, sc_l,
+                            HALF_R: tl.constexpr, BP: tl.constexpr, BD: tl.constexpr,
+                            OT: tl.constexpr):
+        pid = tl.program_id(0)
+        ll = pid % L
+        bh = pid // L
+        hh = bh % H
+        b = bh // H
+        xoff = b * sx_b + hh * sx_h + ll * sx_l
+        ooff = pid * D
+        if ll < VLEN:
+            _rope_row(X, O, C, S, xoff, ooff, ll * sc_l, D, ROT, HALF_R, BP, OT)
+        else:
+            d = tl.arange(0, BD)
+            m = d < D
+            tl.store(O + ooff + d, tl.load(X + xoff + d, mask=m, other=0.0), mask=m)
+
+
+def rope_window_into(out: torch.Tensor, x: torch.Tensor, cos4: torch.Tensor,
+                     sin4: torch.Tensor, vlen: int) -> bool:
+    """out[:, :, :vlen] = RoPE(x[:, :, :vlen]) and out[:, :, vlen:] = x[:, :, vlen:]
+    in one launch -- the remat path's `out.copy_(x)` then
+    `out[:, :, :vlen] = _partial_rope_apply(x[:, :, :vlen], cos4, sin4)`,
+    bit for bit. x/out [B, H, L, D] (out contiguous, same dtype), cos4/sin4
+    [1, 1, >=vlen, rot] in x's dtype. -> False (nothing written) when not covered."""
+    if not (fused_rope_enabled() and os.environ.get("DKV_FUSED_WINDOW_ROPE", "1") != "0"
+            and x.is_cuda and out.is_cuda and cos4.is_cuda) \
+            or x.dim() != 4 or out.shape != x.shape or out.dtype != x.dtype \
+            or not out.is_contiguous() or x.stride(-1) != 1:
+        return False
+    B, H, L, D = x.shape
+    rot = cos4.shape[-1]
+    if (cos4.dim() != 4 or cos4.shape[0] != 1 or cos4.shape[1] != 1 or cos4.shape[2] < vlen
+            or sin4.shape != cos4.shape or sin4.stride() != cos4.stride()
+            or cos4.stride(-1) != 1 or cos4.dtype != x.dtype or sin4.dtype != x.dtype
+            or rot > D or rot % 2 or rot < 2 or not (0 <= vlen <= L)
+            or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)):
+        return False
+    if B * H * L == 0:
+        return True
+    if not _TL:
+        _TL.update({torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32})
+    _rope_window_kernel[(B * H * L,)](
+        x, out, cos4, sin4, H, L, D, rot, vlen,
+        x.stride(0), x.stride(1), x.stride(2), cos4.stride(2),
+        HALF_R=max(16, triton.next_power_of_2(rot // 2)),
+        BP=0 if rot == D else max(16, triton.next_power_of_2(D - rot)),
+        BD=max(16, triton.next_power_of_2(D)),
+        OT=_TL[x.dtype], num_warps=1)
+    return True

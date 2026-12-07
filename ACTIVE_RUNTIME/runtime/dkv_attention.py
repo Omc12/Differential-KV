@@ -495,6 +495,10 @@ _MUTATION_OUT_ACTIVE = _MUTATION_OUT
 #
 # DKV_GRAPH_SAFE_ROUTING=0 restores the compaction.
 _GRAPH_SAFE_ROUTING = os.environ.get("DKV_GRAPH_SAFE_ROUTING", "1") == "1"
+# Reuse the per-layer anchor -> block remap while its inputs are unchanged
+# (see the decode reroute). DKV_REROUTE_CACHE=0 recomputes it every token.
+_REROUTE_CACHE = os.environ.get("DKV_REROUTE_CACHE", "1") == "1"
+_SKIP_CAT1 = os.environ.get("DKV_SKIP_CAT1", "1") == "1"
 # Fused attention for the prefill history path instead of an eager
 # matmul+softmax. DEFAULT ON.
 #
@@ -1251,7 +1255,6 @@ def _remat_attend_impl(kv_manager, sid, captured_layer_idx, current_version,
                         or _rbuf.dtype != dense_k.dtype):
                     _rbuf = torch.empty_like(dense_k)
                     _rbuf_d[_rkey_d] = _rbuf
-                _rbuf.copy_(dense_k)
                 # Same positions on every layer of a step, and one more row per
                 # step: keyed on the block-run signature, the rotation rows are
                 # built once per window change, not per layer per step.
@@ -1273,7 +1276,12 @@ def _remat_attend_impl(kv_manager, sid, captured_layer_idx, current_version,
                     _sind = sin_all[0, _dp.clamp(max=sin_all.shape[1] - 1)].unsqueeze(0).unsqueeze(1).to(dense_k.dtype)
                     if _pk is not None:
                         _wsr["_dense_rot_pos"] = (_pk, _cosd, _sind)
-                _rbuf[:, :, :_vlen] = _pra(dense_k[:, :, :_vlen], _cosd, _sind)
+                # One launch for the copy and the rotation (rope_fused.py, same
+                # bits); the eager form is a copy plus ~7 ops per layer per token.
+                from native_core.sparse_decode.rope_fused import rope_window_into as _rwi
+                if not _rwi(_rbuf, dense_k, _cosd, _sind, _vlen):
+                    _rbuf.copy_(dense_k)
+                    _rbuf[:, :, :_vlen] = _pra(dense_k[:, :, :_vlen], _cosd, _sind)
                 dense_k = _rbuf
     except Exception as _why_err:                                # noqa: BLE001
         # THE ONE THAT HID EVERYTHING. This wraps the whole setup block, so any
@@ -4790,8 +4798,31 @@ def apply_dkv_attention_patch(model, kv_manager):
                                     # only apply the reroute if at least one selected block survives —
                                     # otherwise fall through to full attention rather than collapsing
                                     # onto block 0.
-                                    mask = (selected_anchors.unsqueeze(1) == anchor_indices.unsqueeze(0))
-                                    has_match = mask.any(dim=1)
+                                    # The remap's inputs are the held route (same tensor
+                                    # for the whole routing interval) and this layer's
+                                    # cached block table (same tensor until its metadata
+                                    # changes), so its result is too: reuse it while all
+                                    # three are the same, unmutated tensors. Five launches
+                                    # per layer per token otherwise. DKV_REROUTE_CACHE=0
+                                    # recomputes every token.
+                                    _rr_hit = None
+                                    if _GRAPH_SAFE_ROUTING and _REROUTE_CACHE:
+                                        _rr_c = srl_state.__dict__.setdefault("_reroute_cache", {})
+                                        _rr_e = _rr_c.get(captured_layer_idx)
+                                        if (_rr_e is not None and _rr_e[0] is selected_anchors
+                                                and _rr_e[1] is anchor_indices and _rr_e[2] is block_indices
+                                                and _rr_e[3] == (selected_anchors._version,
+                                                                 anchor_indices._version,
+                                                                 block_indices._version)
+                                                and _rr_e[5] == _rr_e[4]._version):
+                                            _rr_hit = _rr_e[4]
+                                    if _rr_hit is not None:
+                                        block_indices = _rr_hit
+                                        anchor_indices = selected_anchors
+                                        _srl_rerouted = True
+                                    else:
+                                        mask = (selected_anchors.unsqueeze(1) == anchor_indices.unsqueeze(0))
+                                        has_match = mask.any(dim=1)
                                     # ONE sync, not three. bool(has_match.any()) and
                                     # each boolean-mask index below were three separate
                                     # device->host syncs on the SAME predicate -- the
@@ -4801,13 +4832,23 @@ def apply_dkv_attention_patch(model, kv_manager):
                                     # .numel() is then free and integer indexing is a
                                     # plain gather. x[bool_mask] and x[nonzero(mask)]
                                     # select the same rows in the same order.
-                                    if _GRAPH_SAFE_ROUTING:
+                                    if _rr_hit is not None:
+                                        pass
+                                    elif _GRAPH_SAFE_ROUTING:
                                         # Static shape, and no _keep.numel() host
                                         # read -- that guard is itself a sync.
                                         block_idx_in_layer = mask.to(torch.uint8).argmax(dim=1)
+                                        _bi_in, _ai_in = block_indices, anchor_indices
                                         block_indices = block_indices[block_idx_in_layer]
                                         anchor_indices = selected_anchors
                                         _srl_rerouted = True
+                                        if _REROUTE_CACHE:
+                                            srl_state.__dict__.setdefault("_reroute_cache", {})[
+                                                captured_layer_idx] = (
+                                                selected_anchors, _ai_in, _bi_in,
+                                                (selected_anchors._version, _ai_in._version,
+                                                 _bi_in._version),
+                                                block_indices, block_indices._version)
                                     else:
                                         _keep = torch.nonzero(has_match, as_tuple=True)[0]
                                         if _keep.numel() > 0:
@@ -6644,7 +6685,9 @@ def apply_dkv_attention_patch(model, kv_manager):
                             _out_deferred = native_triton_sparse_attn_decode_combined(**_kwargs_deferred)
                             attn_outputs[_b_deferred] = _out_deferred
 
-                    attn_output = torch.cat(attn_outputs, dim=0)
+                    # One session: the cat would only copy it.
+                    attn_output = (attn_outputs[0] if len(attn_outputs) == 1 and _SKIP_CAT1
+                                   else torch.cat(attn_outputs, dim=0))
 
                     attn_output = attn_output.transpose(1, 2).contiguous()
                     attn_output = attn_output.reshape(bsz, q_len, attn_out_dim)
