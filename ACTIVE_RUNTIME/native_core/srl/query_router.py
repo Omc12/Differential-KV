@@ -1113,6 +1113,76 @@ def _adaptive_select(Q, kbt, slots_long, relevance, k_eff, N, topk_env, scale):
     return sel
 
 
+_FUSED_WARNED = False
+
+
+def _try_route_fused(Q, pool, block_indices, anchor_indices, scale, cos, sin,
+                     k_eff, N, topk_env, route_rope, layer_idx):
+    """route_blocks_relevance's default decode path in route_fused's kernels, or
+    None when a setting it does not cover is on (then the PyTorch path runs)."""
+    global _FUSED_WARNED
+    try:
+        from native_core.srl import route_fused as _rf
+        if not _rf.fused_routing_enabled() or not route_rope:
+            return None
+        if (_ROUTE_SCORE_MODE != "max" or _ROUTE_HEADS != "max" or _ROUTE_TOPP > 0.0
+                or topk_env not in (None, "") or not _ROUTER_EXACT_KEY
+                or os.environ.get("DKV_ROUTE_TRACE_TOKEN")):
+            return None
+        from native_core.srl.key_box import (adaptive_routing_enabled, box_routing_enabled,
+                                             table_for, _env_float, _env_int)
+        if box_routing_enabled() or not adaptive_routing_enabled():
+            return None
+        try:
+            ada_min = int(os.environ.get("DKV_ROUTE_ADAPTIVE_MIN_BLOCKS", "0"))
+        except ValueError:
+            ada_min = 0
+        if N <= ada_min:
+            return None
+        from native_core.compression.lowrank import _exact_keys_enabled
+        if not _exact_keys_enabled(Q.device):
+            return None
+        kbt = table_for(pool)
+        if _rf.eligible(Q, pool, anchor_indices, cos, sin, kbt, N) is not None:
+            return None
+        R_all = pool.residual_K_positions.shape[1]
+        try:
+            r_route = int(os.environ.get("DKV_ROUTE_RESIDUALS", "0"))
+        except ValueError:
+            r_route = 0
+        R = min(R_all, r_route) if r_route > 0 else min(64, R_all)
+        if R <= 0:
+            return None
+        beta = 0.0
+        if os.environ.get("DKV_EDGE_ROUTING", "1").strip().lower() not in ("0", "", "false", "off"):
+            try:
+                _b = float(os.environ.get("DKV_EDGE_ROUTE_BETA", "0.25"))
+                _mx = int(os.environ.get("DKV_EDGE_ROUTE_MAXNB", "512"))
+            except ValueError:
+                _b, _mx = 0.25, 512
+            if _b > 0.0 and 3 <= N <= _mx:
+                beta = _b
+        P = _env_float("DKV_ROUTE_ADAPTIVE_P", 0.80)
+        kmax = max(k_eff, _env_int("DKV_ROUTE_ADAPTIVE_KMAX", 64))
+        slots, pos, relevance = _rf.route_fused(Q, pool, block_indices, anchor_indices, cos, sin,
+                                                scale, k_eff, kbt, beta, P, kmax, R)
+    except Exception as ex:                                      # noqa: BLE001
+        if not _FUSED_WARNED:
+            _FUSED_WARNED = True
+            print(f"[DKV] fused router unavailable, using the PyTorch path: {ex!r}", flush=True)
+        return None
+    if _ROUTE_DIST_HOOK is not None:
+        try:
+            _ROUTE_DIST_HOOK(relevance, layer_idx)
+        except Exception:                                        # noqa: BLE001
+            pass
+    if _ROUTE_TOPP_STATS:
+        _ROUTE_TOPP_K_LOG.append(int(slots.numel()))
+    if _ROUTE_DUMP is not None:
+        _route_dump(layer_idx, N, k_eff, Q, relevance, pos)
+    return slots
+
+
 def route_blocks_relevance(
     Q:              torch.Tensor,   # [H, D] current ROTATED query (all query heads)
     pool,                           # NativeBlockPool
@@ -1258,6 +1328,16 @@ def route_blocks_relevance(
         H, D = Q.shape
         L = 1
         Q = Q.unsqueeze(1)  # [H, 1, D]
+
+    # FUSED ROUTER (DKV_ROUTE_FUSED, default on): the default decode path below
+    # (residual router + edge propagation + adaptive count) in three Triton
+    # launches instead of ~25 PyTorch ones; same arithmetic, same selection.
+    # Returns None for anything it does not cover. native_core/srl/route_fused.py.
+    if not is_3d:
+        _fz = _try_route_fused(Q.squeeze(1), pool, block_indices, anchor_indices, scale,
+                               cos, sin, k_eff, N, _topk_env, _route_rope, layer_idx)
+        if _fz is not None:
+            return _fz
 
     slots_long = block_indices.long()
 

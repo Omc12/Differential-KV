@@ -2556,6 +2556,14 @@ def resid_attn_weight(manager, block, k_active):
     return torch.where(cnt > 0, w, torch.ones_like(w))
 
 
+try:
+    from native_core.sparse_decode.rope_fused import (fused_rope_enabled as _fused_rope_on,
+                                                      rope_qk as _rope_qk)
+except Exception:                                                # noqa: BLE001
+    def _fused_rope_on():
+        return False
+
+
 def rotate_half(x):
     """Rotates half the hidden dims of the input."""
     x1 = x[..., : x.shape[-1] // 2]
@@ -2580,6 +2588,13 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
         cos = cos.unsqueeze(1)   # → [B, 1, seq, D]
         sin = sin.unsqueeze(1)
     # dim==4: [B, 1, seq, D] — nothing to do
+
+    # One Triton launch for both tensors instead of twelve eager ops, same bits
+    # (native_core/sparse_decode/rope_fused.py; DKV_FUSED_ROPE=0 restores these).
+    if q.is_cuda and _fused_rope_on():
+        _r = _rope_qk(q, k, cos, sin)
+        if _r is not None:
+            return _r
 
     # Partial RoPE (Qwen3.5/GLM-style: partial_rotary_factor < 1.0) — cos/sin's
     # last dim is only the rotary sub-range; rotate that slice and pass the

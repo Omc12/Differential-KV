@@ -1494,6 +1494,29 @@ class StreamingSparseIngestManager:
             buf_k  = current_block._active_buf_k
             buf_v  = current_block._active_buf_v
 
+            # A block the PREFILL left accumulating has no ring buffer, so every
+            # decode token took the torch.cat fallback below: a fresh copy of the
+            # whole block per token per layer, and _active_fill stayed 0, which
+            # kept assemble_dense_window_kv off its append path -- it repacked
+            # the full dense window (8 copies + 2 fills per layer) every token.
+            # Adopt it into a ring buffer of the decode block's size once (one
+            # copy of its rows); every later token is an in-place row write.
+            # Same values, same views. DKV_PREFILL_RING=0 restores the fallback.
+            if (buf_k is None and current_block.active_k is not None
+                    and current_block.active_k.is_cuda
+                    and os.environ.get("DKV_PREFILL_RING", "1") != "0"):
+                _ak, _av = current_block.active_k, current_block.active_v
+                _n = _ak.shape[2]
+                _cap = max(int(getattr(current_block, "micro_block_size", 0) or 0), _n + 1)
+                buf_k = torch.empty((1, _ak.shape[1], _cap, _ak.shape[3]), device=_ak.device, dtype=_ak.dtype)
+                buf_v = torch.empty((1, _av.shape[1], _cap, _av.shape[3]), device=_av.device, dtype=_av.dtype)
+                buf_k[:, :, :_n].copy_(_ak)
+                buf_v[:, :, :_n].copy_(_av)
+                current_block._active_buf_k, current_block._active_buf_v = buf_k, buf_v
+                current_block._active_fill = fill = _n
+                current_block.active_k = buf_k[:, :, :_n, :]
+                current_block.active_v = buf_v[:, :, :_n, :]
+
             if buf_k is not None and fill < buf_k.shape[2]:
                 # ── Fast path: in-place ring buffer write (zero allocation) ──
                 buf_k[0, :, fill, :] = k[0, :, 0, :]

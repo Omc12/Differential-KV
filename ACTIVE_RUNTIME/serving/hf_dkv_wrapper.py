@@ -83,6 +83,10 @@ def _auto_from_pretrained(model_id, **kwargs):
         print(f"[DKV] {model_id}: not in the AutoModelForCausalLM mapping; "
               f"loading via AutoModelForImageTextToText and using its text decoder.")
         return _AutoComposite.from_pretrained(model_id, **kwargs)
+# Cached os.environ reads (~1,000 per decode token; same answers, every write
+# through os.environ drops the cache). DKV_FAST_ENV=0 disables. native_core/fast_env.py.
+from native_core import fast_env as _fast_env  # noqa: E402
+_fast_env.install()
 from native_core.kv_runtime_manager import KVRuntimeManager
 
 from native_core.sparse_decode.triton_fused_decode import TritonDKV
@@ -1041,6 +1045,15 @@ class PyTorchDKVHFWrapper:
                 self.stop_token_ids.add(model_eos)
 
         apply_dkv_attention_patch(self.model, self.manager)
+        # Piecewise CUDA graphs around DKV's attention at decode (the norms, MLP
+        # and residual adds; DKV_LAYER_GRAPHS=0 disables). Bit-identical output.
+        try:
+            from native_core.graph_runtime.layer_graphs import install as _lg_install
+            _n_lg = _lg_install(self.model, resolve_decoder_layers(self.model))
+            if _n_lg:
+                print(f"[DKV] decode layer graphs on {_n_lg} layers", flush=True)
+        except Exception as _lg_ex:                              # noqa: BLE001
+            print(f"[DKV] layer graphs not installed: {_lg_ex!r}", flush=True)
 
         # Tell the pool how many layers actually hold blocks.  The patch only
         # wraps full-attention layers, so on a hybrid model this is a fraction of
