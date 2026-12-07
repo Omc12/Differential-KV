@@ -795,7 +795,7 @@ class NativeBlockPool:
         _sizing_layers = getattr(self, "sizing_layers", None) or self.num_layers
         return (blocks_per_layer + reserve_blocks_per_layer) * _sizing_layers
 
-    def ensure_allocated(self, n_tokens: int = None) -> None:
+    def ensure_allocated(self, n_tokens: int = None, staged: bool = False) -> None:
         """
         Allocate pool tensors sized to *n_tokens* of context.
 
@@ -819,9 +819,45 @@ class NativeBlockPool:
             # above.  _grow_pool handles unusually long generations.
             n_blocks = max(64, min(n_desired, self.max_blocks))
 
+        if staged:
+            # Prefill boundary (stage_reserve / stage_finish): start empty and
+            # grow to n_blocks a layer at a time, so the codec store fills in
+            # while that layer's raw prefill K/V is freed instead of sitting
+            # next to all of it. Same final size and slot order.
+            self._allocate_tensors(0)
+            self._allocated = True
+            self._stage_target = n_blocks
+            return
         self._allocate_tensors(n_blocks)
         self._allocated = True
         print(f"[Pool] Lazy-allocated {n_blocks} slots for ~{n_tokens} tokens "
+              f"= {self._pool_mb():.1f} MB (device={self.device})")
+
+    def stage_reserve(self, n: int) -> None:
+        """Staged allocation: make n free slots, without passing the target
+        ensure_allocated would have allocated at once. Beyond the target the
+        normal +grow_increment growth takes over, as it would have."""
+        target = getattr(self, "_stage_target", None)
+        if target is None:
+            return
+        need = self.current_blocks + max(0, int(n) - len(self._free_indices))
+        if need > self.current_blocks:
+            # Doubling, not +need: every grow copies the pool so far, and one
+            # grow per layer was ~14 pool copies (29 grows, 143 ms of a 32k
+            # first token). Doubling is ~5 grows and about one copy. The peak
+            # stays at layer 0: by the time the pool doubles to 2k layers'
+            # worth, k layers of raw K/V (3x the codec store's size) are gone.
+            self._grow_pool(min(target, max(need, 2 * self.current_blocks)), staged=True)
+
+    def stage_finish(self) -> None:
+        """Staged allocation: grow to the full target and end staging."""
+        target = getattr(self, "_stage_target", None)
+        if target is None:
+            return
+        if target > self.current_blocks:
+            self._grow_pool(target, staged=True)
+        self._stage_target = None
+        print(f"[Pool] Staged-allocated {self.current_blocks} slots "
               f"= {self._pool_mb():.1f} MB (device={self.device})")
 
     def _ensure_legacy_slots(self) -> None:
@@ -1230,13 +1266,18 @@ class NativeBlockPool:
 
 
 
-    def _grow_pool(self, new_blocks: int = None):
+    def _grow_pool(self, new_blocks: int = None, staged: bool = False):
+        """staged: grow to exactly new_blocks and put the new slots BEHIND the
+        free ones, so slots are handed out in the order one allocation of the
+        final size would give (see stage_reserve)."""
         self._ensure()  # Trigger lazy allocation if pool not yet created
         old_blocks = self.current_blocks
         if old_blocks >= self.max_blocks:
             raise RuntimeError(f"NativeBlockPool is out of memory and has reached its absolute maximum limit of {self.max_blocks} blocks!")
         
-        if new_blocks is None:
+        if staged:
+            new_blocks = min(self.max_blocks, int(new_blocks))
+        elif new_blocks is None:
             new_blocks = min(self.max_blocks, old_blocks + self._grow_increment)
         else:
             new_blocks = min(self.max_blocks, max(new_blocks, old_blocks + self._grow_increment))
@@ -1262,7 +1303,12 @@ class NativeBlockPool:
         # trim measured reserved memory identical with and without the collect
         # (8.82 GB either way), because CPython refcounts the old pool tensors
         # away as soon as they are rebound. empty_cache is what reclaims.
-        _empty_cache(self.device)
+        # Not on a staged grow (one per layer at the prefill boundary): the
+        # pool is small there and the caching allocator reuses the raw K/V the
+        # previous layer freed; handing segments back to the driver each layer
+        # only costs (cudaFree syncs). DKV_STAGED_POOL_TRIM=1 restores it.
+        if not staged or os.environ.get("DKV_STAGED_POOL_TRIM") == "1":
+            _empty_cache(self.device)
         
         _legacy = self._needs_legacy_slots
         new_U = torch.zeros((new_blocks, max_seq_len, rank), device=self.device, dtype=torch.int8)
@@ -1403,14 +1449,18 @@ class NativeBlockPool:
         self._last_used.extend([0.0] * added)
         self.version.extend([0] * added)
         added_range = range(new_blocks - 1, old_blocks - 1, -1)
-        self._free_indices.extend(added_range)
+        if staged:
+            self._free_indices[:0] = added_range   # popped after the free ones
+        else:
+            self._free_indices.extend(added_range)
         self._free_indices_set.update(added_range)
         self.current_blocks = new_blocks
 
         # Same reasoning as the pre-realloc trim above: empty_cache reclaims, the
         # collect only costs. This one runs after the new tensors are live, so
         # there is even less for a collector to find.
-        _empty_cache(self.device)
+        if not staged or os.environ.get("DKV_STAGED_POOL_TRIM") == "1":
+            _empty_cache(self.device)
         
     def allocate_block(self) -> int:
         import time as _time
@@ -2025,8 +2075,11 @@ class NativeBlockPool:
 
         self._stratified_generation += N
 
-    def reset(self):
-        """Completely reset the pool to its initial lightweight state, releasing all grown VRAM."""
+    def reset(self, collect: bool = True):
+        """Completely reset the pool to its initial lightweight state, releasing all grown VRAM.
+
+        collect=False skips the gc.collect calls, for callers that collect
+        themselves (clear_session's idle release)."""
         # Every slot's content is gone: no decode-arena row may be reused.
         if getattr(self, "slot_epoch", None) is not None:
             self.slot_epoch += 1
@@ -2039,10 +2092,12 @@ class NativeBlockPool:
             if hasattr(self, attr):
                 delattr(self, attr)
         self.codec_state = {}
-        gc.collect()
+        if collect:
+            gc.collect()
         _empty_cache(self.device)
 
         self._allocated = False
+        self._stage_target = None
         self.current_blocks = 0
         self._free_indices     = []
         self._free_indices_set = set()
@@ -2078,7 +2133,8 @@ class NativeBlockPool:
             self._allocate_tensors(self.initial_blocks)
             self._allocated = True
 
-        gc.collect()
+        if collect:
+            gc.collect()
         _empty_cache(self.device)
 
 

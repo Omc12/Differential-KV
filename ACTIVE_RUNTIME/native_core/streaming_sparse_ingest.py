@@ -2400,12 +2400,33 @@ class StreamingSparseIngestManager:
         # If init_session deferred a fresh CUDA pool, materialize it now with
         # the actual context length before compressed rows are published.  The
         # exact prefill path above never needs pool-backed rows.
+        #
+        # At the final boundary the pool is grown a layer at a time
+        # (DKV_STAGED_POOL, default on): allocated whole here, its codec store
+        # (0.30 GB at 32k on Qwen2.5-1.5B) sat next to every layer's raw K/V
+        # while layer 0 compressed. Same final size, same slots, same store.
+        _staged = False
         if (
             self.native_pool is not None
             and not getattr(self.native_pool, "_allocated", True)
         ):
-            self.native_pool.ensure_allocated(total_seq_len)
+            _staged = (final
+                       and os.environ.get("DKV_STAGED_POOL", "1") != "0"
+                       and not getattr(self.native_pool, "_shared_basis", False)
+                       and hasattr(self.native_pool, "stage_reserve"))
+            if _staged:
+                self.native_pool.ensure_allocated(total_seq_len, staged=True)
+            else:
+                self.native_pool.ensure_allocated(total_seq_len)
+        try:
+            self._compress_deferred_layers(session_id, layers, total_seq_len, final, _diag,
+                                           staged=_staged)
+        finally:
+            if _staged:
+                self.native_pool.stage_finish()
 
+    def _compress_deferred_layers(self, session_id, layers, total_seq_len, final, _diag,
+                                  staged=False) -> None:
         # 2. Compress PER LAYER.
         #
         # A cross-layer variant (collect every layer's eligible blocks, submit
@@ -2463,6 +2484,9 @@ class StreamingSparseIngestManager:
                 print(f"[DIAG compress_deferred] layer=0 blocks_to_compress={len(blocks_to_compress)}", flush=True)
 
             if blocks_to_compress:
+                if staged:
+                    self.native_pool.stage_reserve(
+                        sum(1 for _b in blocks_to_compress if getattr(_b, "pool_idx", None) is None))
                 _dbg_el = os.environ.get("DKV_DBG_ELASTIC") == "1"
                 if _dbg_el:
                     import torch as _t

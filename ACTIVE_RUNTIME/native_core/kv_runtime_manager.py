@@ -2253,10 +2253,34 @@ class KVRuntimeManager:
         if hasattr(self, "_contig_chunk_lens"):
             self._contig_chunk_lens.pop(session_id, None)
 
+        self._release_idle_pool()
+
         # Trigger garbage collection and empty MPS/CUDA cache
         import gc
         gc.collect()
         _empty_cache(self.device)
+
+    def _release_idle_pool(self) -> None:
+        """Give a lazy pool's memory back once no slot is in use
+        (DKV_RELEASE_IDLE_POOL, default on). clear_session freed the slots but
+        kept the tensors, so the next prompt started with the last one's pool
+        (0.29 GB at 32k on Qwen2.5-1.5B) already allocated, and the prefill
+        boundary's staged growth (DKV_STAGED_POOL) only ever helped the first
+        prompt in a process. Released, the next prefill allocates it again,
+        a layer at a time."""
+        pool = getattr(self, "native_pool", None)
+        if (pool is None or not getattr(pool, "_allocated", False)
+                or not getattr(pool, "lazy", False)
+                or os.environ.get("DKV_RELEASE_IDLE_POOL", "1") == "0"):
+            return
+        if any(getattr(pool, "_ref_counts", ()) or ()):
+            return                                   # another session holds slots
+        if getattr(self, "_session_checkpoints", None):
+            return
+        if self.session_blocks or (self._streaming_mgr is not None
+                                   and getattr(self._streaming_mgr, "session_blocks", None)):
+            return
+        pool.reset(collect=False)
 
     def snapshot_session(self, session_id: str, checkpoint_id: str):
         """

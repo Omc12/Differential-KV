@@ -63,12 +63,20 @@ def _median(xs):
 
 
 def run_point(args) -> Dict[str, Any]:
+    import importlib
     import torch
     from context_ladder import build_filler
-    import kv_baselines as KB
+    import kivi_official as KO
+    # KIVI's arms run under KIVI's own stack (--kivi-python), where DKV's
+    # baselines module need not import.
+    KB = None if args.arm in KO.ARMS else importlib.import_module("kv_baselines")
 
     res: Dict[str, Any] = {"arm": args.arm, "ctx": args.ctx}
-    if args.arm == "dkv":
+    if args.arm in KO.ARMS:
+        tok, model, info = KO.load(args.model, args.arm, args.kivi_path)
+        res.update(info)
+        w = None
+    elif args.arm == "dkv":
         os.environ.setdefault("DKV_RSVD_SEED", "1234")
         os.environ.setdefault("DKV_SVD_SEED", "1234")
         cwd = os.getcwd()
@@ -93,6 +101,7 @@ def run_point(args) -> Dict[str, Any]:
     res["ctx_actual"] = len(ids)
     bparams = json.loads(args.baseline_params)
     K = args.gen
+    ko_call = KO.make_call(model, ids) if args.arm in KO.ARMS else None
 
     def _call(n_tokens: int) -> Dict[str, Any]:
         """ONE generate of n_tokens; TTFT and the decode rate both come from it.
@@ -154,6 +163,9 @@ def run_point(args) -> Dict[str, Any]:
                 out[k] = r.get(k)
         return out
 
+    if ko_call is not None:
+        _call = ko_call                       # kivi_official.py: the same protocol
+
     reps = []
     for rep in range(args.reps + 1):          # +1: first is warmup, discarded
         m = _call(1 + K)
@@ -179,7 +191,7 @@ def run_point(args) -> Dict[str, Any]:
         "inductor_fused": res.get("inductor_fused", True),
     })
     for k in ("kv_physical_gb", "kv_dense_equiv_gb", "kv_compression_x",
-              "kv_acct", "kv_layers", "kv_error"):
+              "kv_acct", "kv_layers", "kv_error", "first_tokens"):
         if k in reps[-1]:
             res[k] = reps[-1][k]
     return res
@@ -251,6 +263,10 @@ def main():
     ap.add_argument("--allow-eager", action="store_true",
                     help="run even without cl.exe. Every timing will then "
                          "understate DKV; only for debugging.")
+    ap.add_argument("--kivi-python", default="",
+                    help="interpreter for the kivi4/kivi2/dense_fa arms (KIVI's own "
+                         "stack; kivi_official.py). Default: this one")
+    ap.add_argument("--kivi-path", default="", help="KIVI checkout (github.com/jy-yuan/KIVI)")
     ap.add_argument("--arm", default="")
     ap.add_argument("--ctx", type=int, default=0)
     ap.add_argument("--point-json", default="")
@@ -317,12 +333,15 @@ def main():
                 continue
             pj = os.path.join(tmp, f"{arm}_{ctx}.json")
             # One child per point: an OOM must not poison the arms after it.
-            cmd = [sys.executable, os.path.abspath(__file__),
+            from kivi_official import ARMS as _KO_ARMS
+            py = (args.kivi_python or sys.executable) if arm in _KO_ARMS else sys.executable
+            cmd = [py, os.path.abspath(__file__),
                    "--model", args.model, "--arm", arm, "--ctx", str(ctx),
                    "--preset", args.preset, "--quant", args.quant,
                    "--gen", str(args.gen), "--reps", str(args.reps),
                    "--chunk", str(args.chunk),
                    "--baseline-params", args.baseline_params,
+                   "--kivi-path", args.kivi_path,
                    "--point-json", pj]
             print(f"  running {key} ...", flush=True)
             try:
