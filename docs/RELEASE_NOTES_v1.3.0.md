@@ -8,6 +8,11 @@ and the source of every number below. The MLX runtime and the C++ engine
 speed was measured on one RTX 4070 SUPER (12.9 GB, Windows 11); full tables,
 logs and commands are in `docs/IMPROVEMENTS_LOG.md`.
 
+Paper (added 2026-12-06): *DKV: The KV Cache as a Memory System for
+Long-Context Decoding*, a preprint that reports this release,
+https://doi.org/10.5281/zenodo.24889785. It continues the July 2026 preprint
+on the earlier MLX low-rank store, https://doi.org/10.5281/zenodo.21539110.
+
 Tests at this tag: 595 passed, 18 skipped (`ACTIVE_RUNTIME/tests`, CUDA; eight
 modules that need MLX or the native binary are not collected on CUDA).
 
@@ -43,8 +48,10 @@ modules that need MLX or the native binary are not collected on CUDA).
 
 ### Reach and memory
 
-- Lean exact mode is on by default. Exact prefill now reaches 24k on granite
-  (was 16k) and 131k on Qwen3.5-4B (was 98k) on the 12.9 GB card.
+- Lean exact mode is on by default. Exact prefill now reaches 20k on granite
+  (was 16k) and 131k on Qwen3.5-4B (was 98k) on the 12.9 GB card. (Corrected
+  2026-12-03: this said 24k on granite, but at 24k the release reserves
+  12.61 GB, above the 94% spill line; V28 in docs/IMPROVEMENTS_LOG.md.)
 - Streaming prefill tiles its history attention. With the low-rank store it
   reached each model's maximum context: 262k on Qwen3.5-4B, 131k on granite.
 - The elastic window keeps prompt history exact up to a budget read from the
