@@ -209,6 +209,7 @@ if HAS_TRITON:
         H: tl.constexpr, D: tl.constexpr, RD: tl.constexpr, GP: tl.constexpr,
         BT: tl.constexpr, VG: tl.constexpr, DOT_BF16: tl.constexpr,
         HAS_PASS: tl.constexpr, SEQ_BY_POOL: tl.constexpr, KG: tl.constexpr,
+        ROPE_ADD: tl.constexpr,
     ):
         # Same arithmetic as _codes_attend_kernel, fewer and narrower loads.
         # The rotary dims are handled as two halves a = [0, RD/2), b = [RD/2, RD):
@@ -277,6 +278,18 @@ if HAS_TRITON:
         l_i = tl.where(first, 1.0, 0.0) + tl.zeros([GP], f32)
         acc = tl.where(first, 1.0, 0.0) * (tl.zeros([GP, D], f32) + av[None, :])
 
+        if ROPE_ADD:
+            # Row t of the block sits at apos + 1 + t. Instead of reading the
+            # table at every absolute position (a fresh 2 x HALF fp32 row per
+            # key row, DRAM-cold at long context: ~20% of this kernel at
+            # 128k-512k), rotate the table's own rows 0..T-1 (shared by every
+            # block, so L2-resident) by the angle at apos + 1:
+            #   cos(a + t) = cos a cos t - sin a sin t,  sin(a + t) = sin a cos t + cos a sin t
+            # A table scaled by an attention factor m (YaRN: cos * m) has
+            # cos[0] = m, and the product carries m twice: divide once.
+            c1 = tl.load(COS + (apos + 1) * s_cos + ia).to(f32)
+            s1 = tl.load(SIN + (apos + 1) * s_sin + ia).to(f32)
+            inv_m = 1.0 / tl.load(COS).to(f32)
         kc_base = KC + p * s_kc_p + h * s_kc_h
         vc_base = VC + p * s_vc_p + h * s_vc_h
         ks_base = KS + p * s_ks_p + h * s_ks_h
@@ -303,9 +316,15 @@ if HAS_TRITON:
                 + tl.load(kgz + ia).to(f32)[None, :]
             kb = akb[None, :] + cb_ * tl.load(kgs + ib).to(f32)[None, :] \
                 + tl.load(kgz + ib).to(f32)[None, :]
-            pos = apos + 1 + jj
-            cs = tl.load(COS + pos[:, None] * s_cos + ia[None, :]).to(f32)  # [BT, HALF]
-            sn = tl.load(SIN + pos[:, None] * s_sin + ia[None, :]).to(f32)
+            if ROPE_ADD:
+                ct = tl.load(COS + jj[:, None] * s_cos + ia[None, :]).to(f32)   # [BT, HALF]
+                st = tl.load(SIN + jj[:, None] * s_sin + ia[None, :]).to(f32)
+                cs = (c1[None, :] * ct - s1[None, :] * st) * inv_m
+                sn = (s1[None, :] * ct + c1[None, :] * st) * inv_m
+            else:
+                pos = apos + 1 + jj
+                cs = tl.load(COS + pos[:, None] * s_cos + ia[None, :]).to(f32)  # [BT, HALF]
+                sn = tl.load(SIN + pos[:, None] * s_sin + ia[None, :]).to(f32)
             kra = ka * cs - kb * sn
             krb = kb * cs + ka * sn
             if DOT_BF16:
@@ -418,6 +437,86 @@ if HAS_TRITON:
         out = acc / l[:, None]
         tl.store(OUT + (h * G + gi[:, None]) * D + dd[None, :],
                  out.to(OUT.dtype.element_ty), mask=gmask[:, None])
+
+    @triton.jit
+    def _reduce_partials_kernel(
+        MO, LO, AO, M2, L2, A2, NS, RCH, G,
+        H: tl.constexpr, D: tl.constexpr, GP: tl.constexpr,
+    ):
+        # One program per (KV head, chunk of RCH partials): fold them into one
+        # (m, l, acc). The merge kernel then folds a few dozen chunks instead of
+        # every split of every block one after another on H programs, which was
+        # 0.3-0.7 ms per layer at 32k-512k (RTX 4070 SUPER, Dec 2026).
+        h = tl.program_id(0)
+        c = tl.program_id(1)
+        gi = tl.arange(0, GP)
+        dd = tl.arange(0, D)
+        gmask = gi < G
+        f32 = tl.float32
+        m = tl.zeros([GP], f32) - 1.0e30
+        l = tl.zeros([GP], f32)
+        acc = tl.zeros([GP, D], f32)
+        i1 = tl.minimum(NS, (c + 1) * RCH)
+        for i in range(c * RCH, i1):
+            o = (i * H + h) * G
+            mi = tl.load(MO + o + gi, mask=gmask, other=float("-inf"))
+            li = tl.load(LO + o + gi, mask=gmask, other=0.0)
+            ai = tl.load(AO + (o + gi[:, None]) * D + dd[None, :], mask=gmask[:, None],
+                         other=0.0)
+            mn = tl.maximum(m, mi)
+            al = tl.exp(m - mn)
+            be = tl.exp(mi - mn)
+            l = l * al + li * be
+            acc = acc * al[:, None] + ai * be[:, None]
+            m = mn
+        o2 = (c * H + h) * G
+        tl.store(M2 + o2 + gi, m, mask=gmask)
+        tl.store(L2 + o2 + gi, l, mask=gmask)
+        tl.store(A2 + (o2 + gi[:, None]) * D + dd[None, :], acc, mask=gmask[:, None])
+
+    @triton.jit
+    def _window_partials_kernel(
+        Q, DK, DV, M2, L2, A2,
+        s_dk_h, s_dk_t, s_dv_h, s_dv_t,
+        scale, G, L, WCH, OFF,
+        H: tl.constexpr, D: tl.constexpr, GP: tl.constexpr, BL: tl.constexpr,
+        PREC: tl.constexpr,
+    ):
+        # The exact window as partials, WCH rows per program, written after the
+        # block chunks (slot OFF + c): the same arithmetic as the merge kernel's
+        # window loop, spread over the GPU instead of H programs.
+        h = tl.program_id(0)
+        c = tl.program_id(1)
+        gi = tl.arange(0, GP)
+        dd = tl.arange(0, D)
+        r = tl.arange(0, BL)
+        gmask = gi < G
+        f32 = tl.float32
+        q = tl.load(Q + (h * G + gi[:, None]) * D + dd[None, :],
+                    mask=gmask[:, None], other=0.0).to(f32)
+        m = tl.zeros([GP], f32) - 1.0e30
+        l = tl.zeros([GP], f32)
+        acc = tl.zeros([GP, D], f32)
+        r1 = tl.minimum(L, (c + 1) * WCH)
+        for r0 in range(c * WCH, r1, BL):
+            rr = r0 + r
+            rv = rr < r1
+            k = tl.load(DK + h * s_dk_h + rr[:, None] * s_dk_t + dd[None, :],
+                        mask=rv[:, None], other=0.0).to(f32)
+            s = tl.dot(q, tl.trans(k), input_precision=PREC) * scale
+            s = tl.where(rv[None, :], s, float("-inf"))
+            mn = tl.maximum(m, tl.max(s, axis=1))
+            al = tl.exp(m - mn)
+            pe = tl.exp(s - mn[:, None])
+            v = tl.load(DV + h * s_dv_h + rr[:, None] * s_dv_t + dd[None, :],
+                        mask=rv[:, None], other=0.0).to(f32)
+            l = l * al + tl.sum(pe, axis=1)
+            acc = acc * al[:, None] + tl.dot(pe, v, input_precision=PREC)
+            m = mn
+        o2 = ((OFF + c) * H + h) * G
+        tl.store(M2 + o2 + gi, m, mask=gmask)
+        tl.store(L2 + o2 + gi, l, mask=gmask)
+        tl.store(A2 + (o2 + gi[:, None]) * D + dd[None, :], acc, mask=gmask[:, None])
 
 
 _SM = {}
@@ -548,15 +647,31 @@ def _halves_ok(cos: torch.Tensor, sin: torch.Tensor) -> bool:
 
 
 def _splits(N: int, H: int, T: int, dev) -> int:
-    """Row splits per block: about 4 programs per SM (read from this GPU), at
-    most 8. On an RTX 4070 SUPER this was within 10% of the best split for
-    granite and Qwen3.5 shapes at 16 and 64 blocks; the rule scales with the
-    GPU's SM count rather than with any one card's numbers."""
-    target = 4 * _sm_count(dev)
+    """Row splits per block: about DKV_CODES_ROWS (default 64) rows per program,
+    at most 16 splits; DKV_CODES_ROWS=0 restores the old rule (about 4 programs
+    per SM, at most 8 splits).
+
+    Dec 2026, RTX 4070 SUPER, 8 KV heads x D128, 1,024-row blocks, every block
+    read: the kernel is latency-bound (gathers, one stage), so more and shorter
+    programs keep more loads in flight. The old rule gave one split from ~28
+    blocks up: 1.87 ms at 128k (126 blocks) vs 0.98-1.01 ms at 8-16 splits,
+    7.0 vs 3.8 ms at 512k. Tiles stay 32 rows, so a split is at least one."""
+    rows = int(os.environ.get("DKV_CODES_ROWS", "64"))
     S = 1
-    while S < 8 and N * H * S < target and (T // (2 * S)) >= 32:
+    if rows <= 0:
+        target = 4 * _sm_count(dev)
+        while S < 8 and N * H * S < target and (T // (2 * S)) >= 32:
+            S *= 2
+        return S
+    while S < 16 and -(-T // S) > rows and (T // (2 * S)) >= 32:
         S *= 2
     return S
+
+
+def _partials_warps(D: int):
+    """Warps for the block-partials kernel, preferred first: 2 at D <= 128
+    (best at every size measured above), 4 then 8 at D = 256."""
+    return (2, 4, 8) if D <= 128 else (4, 8)
 
 
 def _launch_partials(q_g, p, bi, ai, seq, cos, sin, scale, seq_by_pool: bool):
@@ -590,6 +705,12 @@ def _launch_partials(q_g, p, bi, ai, seq, cos, sin, scale, seq_by_pool: bool):
                cos.stride(0), sin.stride(0))
     dot_bf16 = akv.dtype == torch.bfloat16
     v2 = os.environ.get("DKV_CODES_KERNEL", "2") == "2" and _halves_ok(cos, sin)
+    # DKV_CODES_ROPE_ADD=1 (OFF by default): rotate by angle addition from the
+    # table's first T rows (see the kernel). Dec 2026, RTX 4070 SUPER: 0-11%
+    # faster (most at 512k, every block read), but it rounds differently from
+    # the table: at positions near 1M the output moves 0.01-0.027 from the
+    # table's reference (0.002 with the table). Not worth it by default.
+    rope_add = os.environ.get("DKV_CODES_ROPE_ADD", "0") == "1" and cos.shape[0] >= T
     v1_args = {}
 
     def launch(cfg):
@@ -603,6 +724,7 @@ def _launch_partials(q_g, p, bi, ai, seq, cos, sin, scale, seq_by_pool: bool):
                 *strides, float(scale), G, CH, S,
                 H=H, D=D, RD=RD, GP=GP, BT=32, VG=32, KG=32,
                 DOT_BF16=dot_bf16, HAS_PASS=RD < D, SEQ_BY_POOL=seq_by_pool,
+                ROPE_ADD=rope_add,
                 num_warps=warps, num_stages=1,
             )
         else:
@@ -616,10 +738,10 @@ def _launch_partials(q_g, p, bi, ai, seq, cos, sin, scale, seq_by_pool: bool):
                 num_warps=warps, num_stages=1,
             )
 
-    configs = ([("v2", w) for w in _warp_order(D)] if v2 else []) + \
+    configs = ([("v2", w) for w in _partials_warps(D)] if v2 else []) + \
         [("v1", w) for w in _warp_order(D)]
     key = ("partials", dev.index, H, G, D, RD, str(akv.dtype), str(q_g.dtype), v2,
-           seq_by_pool)
+           seq_by_pool, rope_add)
     if not _first_that_runs(key, configs, launch):
         return None
     return MO, LO, AO, S
@@ -729,16 +851,49 @@ def codes_fused_attend(q: torch.Tensor, pool, block_indices: torch.Tensor,
         prec = ("tf32" if torch.backends.cuda.matmul.allow_tf32
                 and _capability(q.device) >= (8, 0) else "ieee")
 
+        # Parallel merge (DKV_CODES_PAR_MERGE=1, default): fold the block
+        # partials in chunks and the window in row ranges, each on its own
+        # programs, so the final merge kernel folds a few dozen slots. The old
+        # single merge (=0) runs H programs through every partial and every
+        # window row in sequence.
+        par = os.environ.get("DKV_CODES_PAR_MERGE", "1") == "1"
+        src = (MO, LO, AO, int(MO.shape[0]))
+
+        def reduce_into(bl, warps):
+            NS = int(MO.shape[0])
+            RCH = max(8, -(-NS // 48)) if NS else 1
+            C1 = -(-NS // RCH) if NS else 0
+            WCH = 256
+            C2 = -(-int(dense_len) // WCH) if win else 0
+            M2 = torch.empty((C1 + C2, H, G), device=q.device, dtype=torch.float32)
+            L2 = torch.empty_like(M2)
+            A2 = torch.empty((C1 + C2, H, G, D), device=q.device, dtype=torch.float32)
+            if C1:
+                _reduce_partials_kernel[(H, C1)](MO, LO, AO, M2, L2, A2, NS, RCH, G,
+                                                 H=H, D=D, GP=GP, num_warps=4)
+            if C2:
+                _window_partials_kernel[(H, C2)](
+                    q_g, dk, dv, M2, L2, A2, dk.stride(0), dk.stride(1), dv.stride(0),
+                    dv.stride(1), float(scale), G, int(dense_len), WCH, C1,
+                    H=H, D=D, GP=GP, BL=bl, PREC=prec, num_warps=warps)
+            return M2, L2, A2, C1 + C2
+
         def launch(cfg):
             bl, warps = cfg
+            if par:
+                mo, lo, ao, ns = reduce_into(bl, warps)
+                w_ = False
+            else:
+                mo, lo, ao, ns = src
+                w_ = win
             _merge_window_kernel[(H,)](
-                q_g, MO, LO, AO, dk, dv,
-                ck if ck is not None else MO, cv if cv is not None else MO, out,
-                dk.stride(0) if win else 0, dk.stride(1) if win else 0,
-                dv.stride(0) if win else 0, dv.stride(1) if win else 0,
+                q_g, mo, lo, ao, dk, dv,
+                ck if ck is not None else mo, cv if cv is not None else mo, out,
+                dk.stride(0) if w_ else 0, dk.stride(1) if w_ else 0,
+                dv.stride(0) if w_ else 0, dv.stride(1) if w_ else 0,
                 ck.stride(0) if ck is not None else 0, cv.stride(0) if cv is not None else 0,
-                float(scale), G, int(MO.shape[0]), int(dense_len) if win else 0,
-                H=H, D=D, GP=GP, BL=bl, HAS_WIN=win, HAS_CURR=ck is not None, PREC=prec,
+                float(scale), G, ns, int(dense_len) if w_ else 0,
+                H=H, D=D, GP=GP, BL=bl, HAS_WIN=w_, HAS_CURR=ck is not None, PREC=prec,
                 num_warps=warps,
             )
 
@@ -746,7 +901,7 @@ def codes_fused_attend(q: torch.Tensor, pool, block_indices: torch.Tensor,
         # ~117 KB of shared memory, which some GPUs have and some do not.
         configs = [(bl, w) for bl in (32, 16) for w in _warp_order(D)]
         key = ("merge", q.device.index, H, G, D, str(q.dtype), str(dk.dtype), win,
-               ck is not None, prec)
+               ck is not None, prec, par)
         if _first_that_runs(key, configs, launch):
             return out.reshape(1, H_q, 1, D)
     out = merge_with_window(MO, LO, AO, q_g.float(), dense_k, dense_v, dense_len, scale,

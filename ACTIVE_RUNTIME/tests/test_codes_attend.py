@@ -243,3 +243,48 @@ def test_configs_fall_back_when_a_gpu_refuses_them(monkeypatch, capsys):
     monkeypatch.setattr(ca, "_codes_attend_kernel", Refuses())        # nothing runs
     assert go() is None
     ca._CFG.clear()
+
+
+@pytest.mark.parametrize("par,rows", [("0", "0"), ("1", "64"), ("1", "128")])
+def test_parallel_merge_and_splits_match_reference(monkeypatch, par, rows):
+    # Dec 2026 launch changes: more row splits per block (DKV_CODES_ROWS) and
+    # the parallel merge (DKV_CODES_PAR_MERGE) only move work between programs;
+    # the answer must not change. Many blocks, so the merge folds several chunks,
+    # and a window longer than one window chunk (256 rows).
+    from native_core.sparse_decode.codes_attend import codes_fused_attend, reference_attend
+    monkeypatch.setenv("DKV_CODES_PAR_MERGE", par)
+    monkeypatch.setenv("DKV_CODES_ROWS", rows)
+    H, G, D, P, T = 8, 4, 128, 64, 1024
+    seq = torch.full((P,), T)
+    seq[5] = 17
+    anc = torch.arange(P) * (T + 1)
+    pool = _make_pool(P, T, H, D, seq, anc, seed=7)
+    bi = torch.arange(P, device="cuda")
+    cos, sin = _rope_tables(P * (T + 1) + 64, D)
+    q = torch.randn(1, H * G, 1, D, device="cuda", dtype=torch.bfloat16)
+    dk = torch.randn(1, H, 1000, D, device="cuda", dtype=torch.float16)
+    dv = torch.randn(1, H, 1000, D, device="cuda", dtype=torch.float16)
+    out = codes_fused_attend(q, pool, bi, anc.cuda(), cos, sin, dk, dv, 900, G, None)
+    ref = reference_attend(q, pool, bi, anc.cuda(), cos, sin, dk, dv, 900, G, None)
+    assert (out.float() - ref.float()).abs().max().item() < 2e-2
+
+
+@pytest.mark.parametrize("start", [0, 1_000_000])
+def test_rope_by_angle_addition(monkeypatch, start):
+    # DKV_CODES_ROPE_ADD=1 (off by default): the same rotation from the table's
+    # first T rows. At small positions it agrees with the table as the table
+    # path does; near 1M it rounds differently (measured 0.01-0.027), hence the
+    # looser bound there and the default off. A scaled (YaRN-style) table too.
+    from native_core.sparse_decode.codes_attend import codes_fused_attend, reference_attend
+    monkeypatch.setenv("DKV_CODES_ROPE_ADD", "1")
+    H, G, D, P, T = 8, 4, 128, 12, 1024
+    seq = torch.full((P,), T)
+    anc = start + torch.arange(P) * (T + 1)
+    pool = _make_pool(P, T, H, D, seq, anc, seed=1)
+    cos, sin = _rope_tables(start + P * (T + 1) + 64, D, base=500000.0)
+    cos, sin = cos * 1.2, sin * 1.2
+    q = torch.randn(1, H * G, 1, D, device="cuda", dtype=torch.bfloat16)
+    bi = torch.arange(P, device="cuda")
+    out = codes_fused_attend(q, pool, bi, anc.cuda(), cos, sin, None, None, 0, G, None)
+    ref = reference_attend(q, pool, bi, anc.cuda(), cos, sin, None, None, 0, G, None)
+    assert (out.float() - ref.float()).abs().max().item() < (2e-2 if start == 0 else 5e-2)
