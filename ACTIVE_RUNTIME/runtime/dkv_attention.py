@@ -2564,6 +2564,120 @@ def resid_attn_weight(manager, block, k_active):
     return torch.where(cnt > 0, w, torch.ones_like(w))
 
 
+def resid_attn_weights(manager, blocks, k_active_all):
+    """resid_attn_weight for every block of one compress call, same results.
+
+    k_active_all: [N, >=T, H_kv * D], row i the unrotated active keys of
+    blocks[i]. The per-block form cost ~1.4 ms a block at the prefill
+    boundary (840 blocks at 32k on Qwen2.5-1.5B: a third of the boundary's
+    3.8 s): five host syncs each (`rows.any()`, three boolean-mask gathers,
+    `w[cnt > 0]`). Here the masks of all blocks reach the host in two
+    transfers; each block's keys then rotate, and its logits, softmax and
+    reductions run, with the same calls on the same rows, in the same order
+    and with the same shapes as before, so every weight is bit-identical
+    (tests/test_resid_attn_batched.py). Falls back to the per-block form when
+    the blocks do not share one session and layer: returns None, and the
+    caller then makes the per-block calls. Does not touch the engagement
+    counter; the caller counts the weights it uses, as the per-block form did.
+    DKV_RESID_ATTN_BATCHED=0 restores the per-block calls.
+    """
+    n = len(blocks)
+    if os.environ.get("DKV_RESID_ATTN_BATCHED", "1") == "0" or n == 0:
+        return None
+    store = getattr(manager, "_qres", None)
+    rotary = getattr(manager, "_qres_rotary", None)
+    if not store or not rotary:
+        return [None] * n
+    sid = getattr(blocks[0], "session_id", None)
+    lay = getattr(blocks[0], "layer_idx", None)
+    if any(getattr(b, "session_id", None) != sid or getattr(b, "layer_idx", None) != lay
+           for b in blocks):
+        return None
+    ent = store.get(sid, {}).get(lay)
+    if ent is None:
+        return [None] * n
+    Q, P, _pri, scale, _c = ent
+    T = k_active_all.shape[1]
+    toks_all, ok = [], []
+    for b in blocks:
+        toks = list(getattr(b, "token_indices", []) or [])
+        if len(toks) == T + 1:
+            toks = toks[1:]
+        ok.append(len(toks) == T)
+        toks_all.append(toks if len(toks) == T else [0] * T)
+    out = [None] * n
+    if not any(ok):
+        return out
+    dev = k_active_all.device
+    pos = torch.as_tensor(toks_all, device=dev, dtype=torch.long)            # [N,T]
+    Hq, D = Q.shape[1], Q.shape[2]
+    Hkv = k_active_all.shape[2] // D
+    nope = lay in (getattr(manager, "_nope_layers", None) or ())
+    Pd = P.to(dev)
+    vis = pos.unsqueeze(1) <= Pd.view(1, -1, 1)                              # [N,M,T]
+    rows = vis.any(2)                                                        # [N,M]
+    rows_cpu = rows.cpu()                                                    # host sync 1
+    nz = rows.nonzero()                                                      # [R,2] block-major
+    counts = rows_cpu.sum(1).tolist()
+    Qf = Q.to(dev)
+    lgs = []
+    offs = 0
+    G = 4                    # blocks per rotary-table call
+    c0, tabs = -G, None
+    for i in range(n):
+        c = int(counts[i])
+        idx = nz[offs:offs + c, 1]
+        offs += c
+        if not ok[i] or c == 0:
+            lgs.append(None)
+            continue
+        vr = vis[i].index_select(0, idx)
+        # Rotary tables for G blocks per call (a table row depends only on its
+        # position, so these are the rows the per-block call gives); the keys
+        # rotate and expand to the query heads one block at a time. Rotating
+        # every block at once held their fp32 keys, rotated keys and tables
+        # together (+9 to +50 MB of peak at 8k); a table call per block cost
+        # ~0.3 s at 32k (840 blocks).
+        if i >= c0 + G:
+            c0, tabs = i, None
+            cos, sin = rotary(k_active_all[:1, :1].float(), pos[i:i + G])
+            if nope:
+                cos, sin = _nope_tables(cos, sin)
+            tabs = (cos.float(), sin.float())
+            del cos, sin
+        ki = k_active_all[i, :T].reshape(T, Hkv, D).transpose(0, 1).unsqueeze(0).float()
+        _, kri = apply_rotary_pos_emb(ki, ki, tabs[0][i - c0:i - c0 + 1], tabs[1][i - c0:i - c0 + 1])
+        kri = kri[0].repeat_interleave(Hq // Hkv, 0)                         # [Hq,T,D]
+        del ki
+        # Scale and mask in place: the same values, one [Hq, m, T] fp32 copy
+        # fewer live per block than the per-block form (which pays for the tables).
+        lg = torch.einsum("mhd,htd->hmt", Qf.index_select(0, idx).float(), kri).mul_(scale)
+        del kri
+        lg.masked_fill_(~vr.unsqueeze(0), float("-inf"))
+        p = torch.softmax(lg, dim=-1)
+        del lg
+        p = p.mean(0)
+        cnt = vr.float().sum(0)
+        w = p.sum(0) / cnt.clamp(min=1)
+        lgs.append((w, cnt))
+    live = [i for i, e in enumerate(lgs) if e is not None]
+    if not live:
+        return out
+    pos_mask = torch.stack([lgs[i][1] for i in live]) > 0                    # [L,T]
+    pm_cpu = pos_mask.cpu()                                                  # host sync 2
+    pm_nz = pos_mask.nonzero()
+    pm_counts = pm_cpu.sum(1).tolist()
+    offs = 0
+    for j, i in enumerate(live):
+        w, cnt = lgs[i]
+        c = int(pm_counts[j])
+        sel = pm_nz[offs:offs + c, 1]
+        offs += c
+        w = w / w.index_select(0, sel).mean().clamp(min=1e-12)
+        out[i] = torch.where(cnt > 0, w, torch.ones_like(w))
+    return out
+
+
 try:
     from native_core.sparse_decode.rope_fused import (fused_rope_enabled as _fused_rope_on,
                                                       rope_qk as _rope_qk)

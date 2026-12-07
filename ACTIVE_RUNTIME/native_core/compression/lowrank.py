@@ -39,7 +39,21 @@ def _svd_energy_target() -> float:
     return min(max(v, 0.5), 1.0 - 1e-9)
 
 
-def _rsvd_omega(*shape, device=None, dtype=torch.float32) -> torch.Tensor:
+# A compress call may cover a slice of the batch the sketch was drawn for (the
+# prefill boundary splits each batch to bound its transients). Set by
+# compress_layer_blocks_gpu(omega_slice=(offset, span)); read by the batched
+# draws, which then take rows [offset, offset + N) of the span-row draw -- the
+# rows those blocks get when the whole batch compresses at once.
+import threading as _threading
+_OMEGA_TLS = _threading.local()
+_OMEGA_SPAN_CACHE = {}
+
+
+def _omega_slice():
+    return getattr(_OMEGA_TLS, "slice", None)
+
+
+def _rsvd_omega(*shape, device=None, dtype=torch.float32, batch_slice=None) -> torch.Tensor:
     """Deterministic random projection for the randomized SVD.
 
     The rSVD sketches B = A @ Omega with a RANDOM Omega. Every call site used a
@@ -70,6 +84,20 @@ def _rsvd_omega(*shape, device=None, dtype=torch.float32) -> torch.Tensor:
                                   os.environ.get("DKV_SVD_SEED", "0")))
     except ValueError:
         seed = 0
+    if batch_slice is not None:
+        # The draw the whole batch would have made (span rows), cached on the CPU
+        # for the batch's other slices, then this slice's rows.
+        off, span = int(batch_slice[0]), int(batch_slice[1])
+        key = (seed, span, tuple(shape[1:]), dtype)
+        full = _OMEGA_SPAN_CACHE.get(key)
+        if full is None:
+            g = torch.Generator(device="cpu")
+            g.manual_seed(seed)
+            full = torch.randn(span, *shape[1:], generator=g, dtype=dtype, device="cpu")
+            _OMEGA_SPAN_CACHE.clear()
+            _OMEGA_SPAN_CACHE[key] = full
+        out = full[off:off + shape[0]].contiguous()
+        return out.to(device) if device is not None and str(device) != "cpu" else out
     g = torch.Generator(device="cpu")
     g.manual_seed(seed)
     out = torch.randn(*shape, generator=g, dtype=dtype, device="cpu")
@@ -1368,7 +1396,8 @@ def _split_kv_factors(deltas, half_d, split, n_oversamples, max_rproj, chnorm):
         if max_rproj > 0:
             rp = min(rp, max_rproj)
         r = min(r, rp)
-        Om = _rsvd_omega(N, half_d, rp, device=deltas.device, dtype=torch.float32)
+        Om = _rsvd_omega(N, half_d, rp, device=deltas.device, dtype=torch.float32,
+                         batch_slice=_omega_slice())
         Y = torch.matmul(Xn, Om)
         for _ in range(2):
             Y = torch.matmul(Xn, torch.matmul(Xn.transpose(1, 2), Y))
@@ -1393,15 +1422,24 @@ def _split_kv_factors(deltas, half_d, split, n_oversamples, max_rproj, chnorm):
     return torch.cat(Us, dim=2), Vh
 
 
-def compress_layer_blocks_gpu(blocks_list, rank: int, manager = None) -> bool:
+def compress_layer_blocks_gpu(blocks_list, rank: int, manager = None,
+                              omega_slice=None) -> bool:
     """
     Compress a list of StreamingKVBlock objects batched together entirely on the GPU.
     Uses randomized SVD for efficiency and maintains correct K/V layout.
+
+    omega_slice=(offset, span): these blocks are rows [offset, offset + len)
+    of a span-block batch; their rSVD sketches are that batch's rows, so the
+    result is the same as compressing the whole batch at once.
     """
     if not blocks_list:
         return True
-    with _tf32_matmul():
-        return _compress_layer_blocks_gpu_inner(blocks_list, rank, manager)
+    _OMEGA_TLS.slice = omega_slice
+    try:
+        with _tf32_matmul():
+            return _compress_layer_blocks_gpu_inner(blocks_list, rank, manager)
+    finally:
+        _OMEGA_TLS.slice = None
 
 
 def _batch_layer_idx(blocks_list) -> int:
@@ -1443,6 +1481,7 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
     stacked_k = torch.cat([b.active_k.permute(0, 2, 1, 3).reshape(1, T_active, -1) for b in blocks_list], dim=0)
     stacked_v = torch.cat([b.active_v.permute(0, 2, 1, 3).reshape(1, T_active, -1) for b in blocks_list], dim=0)
     flat_batch = torch.cat([stacked_k, stacked_v], dim=2)
+    stacked_v = None                     # dead; stacked_k is read per block below
 
     # 2. Compute GPU deltas
     stacked_anchors = torch.cat([b.anchor_kv.reshape(1, -1) for b in blocks_list], dim=0)
@@ -1630,7 +1669,8 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
     try:
         if _kv_split is not None or _codes_nofactor:
             raise _SkipJointSVD()
-        Omega = _rsvd_omega(N_blocks, feat_dim, r_proj, device=gpu_device, dtype=torch.float32)
+        Omega = _rsvd_omega(N_blocks, feat_dim, r_proj, device=gpu_device, dtype=torch.float32,
+                            batch_slice=_omega_slice())
         Y = torch.matmul(deltas_normalized, Omega)                         # [N, T, r_proj]
         # Issue 3 fix: two power iterations instead of one — matches MLX rSVD (n_iter=2)
         # and the single-block CPU path.  Tighter subspace capture improves energy_retained
@@ -1720,6 +1760,11 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
     ranks = k.tolist()
     if _codes_nofactor:
         ranks = [1] * N_blocks           # the energy rule's floor of 4 > the 1 column
+
+    # The SVD inputs are dead from here on: release them before the pool write,
+    # where a compress call's memory peaks (prefill boundary, see
+    # streaming_sparse_ingest._boundary_batch_cap). Nothing is recomputed.
+    deltas_svd = deltas_normalized = None
 
     # 5. Conversion and Sanitization
     U_fp16 = U.to(torch.float16)
@@ -2013,6 +2058,7 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
 
     # Collect per-block residual selections for one batched pool write below.
     _rk_pos, _rk_val, _rv_pos, _rv_val = [], [], [], []
+    _aw_all = None                       # batched residual attention weights, lazily
     for i, block in enumerate(blocks_list):
         rel_error_K = rel_error_K_all[i]
         rel_error_V = rel_error_V_all[i]
@@ -2446,13 +2492,32 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
                 _aw = None
                 from runtime.native_block_pool import resid_attn_enabled as _rae
                 if _rae():
-                    try:
-                        from runtime.dkv_attention import resid_attn_weight
-                        _aw = resid_attn_weight(manager, block, stacked_k[i, :T_active])
-                    except Exception as _awe:                        # noqa: BLE001
-                        if os.environ.get("DKV_DBG_RESIDUAL_ERRORS") == "1":
-                            print(f"[DKV] resid-attn weight failed: {_awe}", flush=True)
-                        _aw = None
+                    # Every block's weight in one batched call, on first use
+                    # (dkv_attention.resid_attn_weights: same values, two host
+                    # syncs per call instead of five per block).
+                    if _aw_all is None:
+                        try:
+                            from runtime.dkv_attention import resid_attn_weights
+                            _aw_all = resid_attn_weights(manager, blocks_list,
+                                                         stacked_k[:, :T_active])
+                            if _aw_all is None:
+                                _aw_all = False
+                        except Exception as _awe:                    # noqa: BLE001
+                            if os.environ.get("DKV_DBG_RESIDUAL_ERRORS") == "1":
+                                print(f"[DKV] resid-attn weights failed: {_awe}", flush=True)
+                            _aw_all = False
+                    if _aw_all is False:
+                        try:
+                            from runtime.dkv_attention import resid_attn_weight
+                            _aw = resid_attn_weight(manager, block, stacked_k[i, :T_active])
+                        except Exception as _awe:                    # noqa: BLE001
+                            if os.environ.get("DKV_DBG_RESIDUAL_ERRORS") == "1":
+                                print(f"[DKV] resid-attn weight failed: {_awe}", flush=True)
+                            _aw = None
+                    else:
+                        _aw = _aw_all[i]
+                        if _aw is not None:
+                            manager._qres_used = getattr(manager, "_qres_used", 0) + 1
                     if _aw is not None:
                         joint_err = joint_err * _aw.to(joint_err.dtype)
 
@@ -2603,6 +2668,11 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
     # dynamic rank are zeroed, exactly what the per-block path leaves in the
     # slot), so the pool bytes are bit-identical — proven by
     # test_write_blocks_batched_parity + test_compress_gpu_smoke.
+    # Dead from here on (the per-block residual loop above was their last
+    # reader); released before the pool write, this call's memory peak.
+    recon_all = recon_K_all = recon_V_all = recon_K = recon_V = None
+    stacked_k = None
+
     if pool is not None:
         _pool_rank = pool.U.shape[2]
         _need_alloc = [b for b in blocks_list if getattr(b, 'pool_idx', None) is None]

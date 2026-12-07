@@ -1879,16 +1879,27 @@ class StreamingSparseIngestManager:
             # natural per-layer batch there is only ~49 blocks — the "cap" was
             # acting as a floor and inflating every transient ~5x.
             _B_MAX = int(os.environ.get("DKV_COMPRESS_BLOCK_BATCH", "64"))
-            # Memory-tight boundary (see compress_deferred_blocks(final=True)):
-            # a 64-block batch's transients are ~3 GB on Qwen3.5-4B.
+            # Prefill boundary (see compress_deferred_blocks(final=True)): each
+            # _B_MAX batch compresses in slices of _cap blocks. A 64-block batch's
+            # transients are ~3 GB on Qwen3.5-4B (~0.8 GB per layer on
+            # Qwen2.5-1.5B at 32k, the whole prefill peak's excess). A slice
+            # takes the rSVD sketch rows the whole batch would give its blocks
+            # (omega_slice), so slicing changes no result. It used to shrink
+            # _B_MAX itself, which redrew the sketch per slice: outputs then
+            # depended on how much VRAM was free at the boundary.
             _cap = getattr(self, "_compress_batch_cap", None)
-            if _cap:
-                _B_MAX = min(_B_MAX, int(_cap))
+            _B_SUB = min(_B_MAX, int(_cap)) if _cap else _B_MAX
             for _T_active, _group in _by_T.items():
+                _slices = []
                 for _cs in range(0, len(_group), _B_MAX):
-                    _sub = _group[_cs:_cs + _B_MAX]
+                    _batch = _group[_cs:_cs + _B_MAX]
+                    for _ss in range(0, len(_batch), _B_SUB):
+                        _slices.append((_batch[_ss:_ss + _B_SUB],
+                                        (_ss, len(_batch)) if _B_SUB < len(_batch) else None))
+                for _sub, _om in _slices:
                     try:
-                        _ok = compress_layer_blocks_gpu(_sub, _rank, manager=self.manager)
+                        _ok = compress_layer_blocks_gpu(_sub, _rank, manager=self.manager,
+                                                        omega_slice=_om)
                         if _ok:
                             _gpu_compressed_count += len(_sub)
                             # POST-CONDITION. compress_layer_blocks_gpu runs
@@ -2321,13 +2332,26 @@ class StreamingSparseIngestManager:
         allocated only 9.49). So: return cached blocks first, and if less than
         DKV_BOUNDARY_HEADROOM_GB (default 4.0) remains under the 94% line,
         compress 16 blocks at a time (~0.7 GB). Arithmetic is unchanged --
-        batching only groups independent per-block SVDs.
+        batching only groups independent per-block SVDs, and each slice takes
+        the sketch rows of the whole batch (lowrank.compress_layer_blocks_gpu's
+        omega_slice).
+
+        DKV_BOUNDARY_BATCH (default 8) slices the boundary ALWAYS, not only
+        when memory is tight: the boundary batch's transients were the whole
+        of the prefill peak's excess over the store (Qwen2.5-1.5B, 32k: ~0.8 GB
+        for one layer's ~122 blocks). 0 restores the headroom rule.
         """
         try:
             import torch as _t
             if not _t.cuda.is_available():
                 return None
             _t.cuda.empty_cache()
+            try:
+                _always = int(os.environ.get("DKV_BOUNDARY_BATCH", "8"))
+            except ValueError:
+                _always = 8
+            if _always > 0:
+                return _always
             total = _t.cuda.get_device_properties(_t.cuda.current_device()).total_memory
             used = max(_t.cuda.memory_reserved(), _t.cuda.memory_allocated())
             room = 0.94 * total - used

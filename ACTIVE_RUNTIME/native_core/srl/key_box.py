@@ -222,7 +222,7 @@ def _rotary_for(manager):
     return ("rope", fn) if fn is not None else (None, None)
 
 
-def exact_key_boxes(blocks_list, manager, chunk: int = 16
+def exact_key_boxes(blocks_list, manager, chunk: Optional[int] = None
                     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     """Post-RoPE (min, max) over each block's exact keys -> two [N, H_kv, D].
 
@@ -232,6 +232,16 @@ def exact_key_boxes(blocks_list, manager, chunk: int = 16
     """
     if not blocks_list:
         return None
+    if chunk is None:
+        # Blocks per group (DKV_KEY_BOX_CHUNK, default 4). Each group's rotated
+        # keys and their fp32 copy are transients of the prefill boundary, where
+        # memory peaks (16 blocks of 1,024 rows: ~0.15 GB on Qwen2.5-1.5B).
+        # 4 vs 16 at 32k: peak 4.461 vs 4.480 GB, TTFT level. Every statistic
+        # is per block, so the grouping changes no result.
+        try:
+            chunk = max(1, int(os.environ.get("DKV_KEY_BOX_CHUNK", "4")))
+        except ValueError:
+            chunk = 4
     mode, rot = _rotary_for(manager)
     if mode is None:
         return None
