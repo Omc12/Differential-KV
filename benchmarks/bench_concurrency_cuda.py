@@ -140,6 +140,9 @@ def run_arm(args):
                  "peak_reserved_gb": torch.cuda.max_memory_reserved() / 1e9}
             rec["sessions"].append(s)
             print(json.dumps(s), flush=True)
+            # saved after every session: an arm cut off by --timeout keeps the sessions it finished
+            with open(args.point_json, "w", encoding="utf-8") as f:
+                json.dump({**rec, "status": "running", "max_clean_sessions": len(rec["sessions"])}, f)
             if max(s["peak_gb"], s["peak_reserved_gb"]) > total * SPILL_FRACTION:
                 status = "spilled"
             elif i > 0 and dt > first_s * CLIFF_RATIO:
@@ -225,6 +228,10 @@ def main():
         if os.path.exists(pj):
             with open(pj, encoding="utf-8") as f:
                 rec = json.load(f)
+            if rec.get("status") == "running":
+                # cut off by --timeout (or killed) after these sessions; each one finished cleanly
+                rec["status"] = "timeout"
+                rec["hit_n_max"] = False
         else:
             rec = {"arm": arm, "status": "died", "error": "child wrote nothing"}
         rec["wall_s"] = round(time.time() - t0, 1)
