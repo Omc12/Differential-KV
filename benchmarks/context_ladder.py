@@ -273,8 +273,8 @@ def report(paths: List[str]) -> None:
             kv = r.get("kv_physical_gb")
             print(f"{r.get('arm','?'):>6} {r.get('ctx',0):>8} "
                   f"{r.get('ctx_actual','-'):>8} "
-                  f"{(f'{r['peak_gb']:.2f}' if r.get('peak_gb') else '-'):>9} "
-                  f"{(f'{r['wall_s']:.1f}' if r.get('wall_s') else '-'):>8} "
+                  f"{(format(r['peak_gb'], '.2f') if r.get('peak_gb') else '-'):>9} "
+                  f"{(format(r['wall_s'], '.1f') if r.get('wall_s') else '-'):>8} "
                   f"{(f'{kv:.3f}' if kv else '-'):>8} "
                   f"{r.get('status','?'):>8}")
         # Slope: the marginal GB per 1k tokens, from the largest two OK points

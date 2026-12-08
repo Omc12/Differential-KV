@@ -982,8 +982,8 @@ def main():
             quantization_config = None
 
     print(f'Loading DKV runtime with model: {args.model}...')
-    print(f'[DKV Debug] settings: device={_best_device}, preset={args.preset}, serving_mode={args.serving_mode}, rank={args.rank or 'runtime default'}')
-    print(f'  rank={args.rank or 'runtime default'}  micro_block_size={args.micro_block_size or 'runtime default'}  serving_mode={args.serving_mode}')
+    print(f'[DKV Debug] settings: device={_best_device}, preset={args.preset}, serving_mode={args.serving_mode}, rank={args.rank or "runtime default"}')
+    print(f'  rank={args.rank or "runtime default"}  micro_block_size={args.micro_block_size or "runtime default"}  serving_mode={args.serving_mode}')
     print(f'  max_resident_sessions={args.max_resident_sessions}  quantization={"4bit" if args.load_in_4bit else ("8bit" if args.load_in_8bit else "none")}')
     print(f'  [Tip] Set DKV_TELEMETRY=1 to enable VRAM + block state logging')
     
