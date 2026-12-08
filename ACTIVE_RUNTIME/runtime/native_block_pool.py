@@ -1828,6 +1828,7 @@ class NativeBlockPool:
         basis_rows=None,         # [N] long — rows from a prior assign_basis()
         key_deltas=None,         # [N, S, kv, hd] anchor-relative keys (hybrid store)
         values=None,             # [N, S, kv, hd] values as they are (codes store)
+        pool_indices_cpu=None,   # the same slots as a host list, when the caller has them (no host syncs)
     ):
         """Vectorized equivalent of N write_block() calls that share seq_len.
 
@@ -1846,7 +1847,7 @@ class NativeBlockPool:
         # caller records a fresh one (native_core/srl/key_box.py).
         _kbt = getattr(self, "key_box_table", None)
         if _kbt is not None:
-            _kbt.invalidate(pool_indices)
+            _kbt.invalidate(pool_indices_cpu if pool_indices_cpu is not None else pool_indices)
         _bump_slot_epoch(self, pool_indices)    # stale decode arena rows
         N = int(pool_indices.shape[0])
         if N == 0:
@@ -1896,7 +1897,7 @@ class NativeBlockPool:
             U_eff = U_new
 
         # ── int8 U quant with a per-block scale (matches write_block) ──
-        self.U[pidx] = 0
+        self.U.index_fill_(0, pidx, 0)          # = U[pidx] = 0, without the scalar index_put's host sync
         U_sliced = U_eff[:, :write_seq, :write_rank].float()              # [N, s, r]
         max_abs = U_sliced.abs().amax(dim=(1, 2))                         # [N]
         scale_u = torch.clamp(max_abs / 127.0, min=1e-5).to(self.dtype)   # [N]
@@ -1915,7 +1916,7 @@ class NativeBlockPool:
             Vd = V.to(dev)
             vk = Vd[:, :write_rank, :num_kv * h_dim].reshape(N, write_rank, num_kv, h_dim)
             vv = Vd[:, :write_rank, num_kv * h_dim:].reshape(N, write_rank, num_kv, h_dim)
-            self.V_KV[pidx] = 0
+            self.V_KV.index_fill_(0, pidx, 0)
             if self._vkv_halves == 2:
                 self.V_KV[pidx, 0, :write_rank] = vk.to(self.dtype)
             self.V_KV[pidx, self._vkv_halves - 1, :write_rank] = vv.to(self.dtype)
@@ -1944,7 +1945,7 @@ class NativeBlockPool:
         # Same contract as write_block: record what was stored, not what was
         # offered, or slots past capacity become phantom anchor copies.
         _warn_block_truncation(int(seq_len), pool_max_seq)
-        self.seq_lens[pidx] = write_seq
+        self.seq_lens.index_fill_(0, pidx, write_seq)
         # Record the ACTUAL span of a routing block, host-side and free (seq_len is
         # already a Python int here, so no device read). The router needs it: K is
         # meaningless on its own, the quantity that has to match MLX is the routed
@@ -1970,12 +1971,12 @@ class NativeBlockPool:
         # One transfer, not one per block: int(pidx[i]) on a device tensor is a
         # device->host sync, and this loop ran it once per block in the batched
         # write -- 1,596 hits in the sync recorder during prefill.
-        for _p in pidx.tolist():
+        for _p in (pool_indices_cpu if pool_indices_cpu is not None else pidx.tolist()):
             self.version[_p] += 1
 
         # ── residuals (padded [N, max_res]; slots zeroed first) ──
-        self.residual_K_positions[pidx] = -1
-        self.residual_V_positions[pidx] = -1
+        self.residual_K_positions.index_fill_(0, pidx, -1)
+        self.residual_V_positions.index_fill_(0, pidx, -1)
         if self.residual_quant in ("int4", "int8"):
             if self.comp_res_k_q is not None:
                 self.comp_res_k_q[pidx] = 0

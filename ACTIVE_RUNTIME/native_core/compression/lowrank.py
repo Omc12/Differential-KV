@@ -18,6 +18,34 @@ from typing import List, Optional, Tuple
 import torch
 
 
+
+
+def _h2d(data, dtype, device):
+    """A host list/array onto `device` without a host sync: pinned staging and a non-blocking copy (a pageable
+    copy waits for the whole stream first). Same values as torch.tensor(data, dtype=dtype, device=device)."""
+    t = torch.tensor(data, dtype=dtype)
+    if torch.device(device).type != "cuda":
+        return t.to(device)
+    return t.pin_memory().to(device, non_blocking=True)
+
+
+def _weights_to_host(aw_all):
+    """resid_attn_weights' per-block weights on the host in one transfer: list of fp32 CPU tensors (None where the
+    block had none), or False when there is no batched list (the per-block fallback)."""
+    if not isinstance(aw_all, (list, tuple)):
+        return False
+    live = [j for j, a in enumerate(aw_all) if a is not None]
+    out = [None] * len(aw_all)
+    if live:
+        flat = torch.cat([aw_all[j].float().reshape(-1) for j in live]).cpu()
+        o = 0
+        for j in live:
+            n = aw_all[j].numel()
+            out[j] = flat[o:o + n].view(aw_all[j].shape)
+            o += n
+    return out
+
+
 def _svd_energy_target() -> float:
     """Fraction of spectral energy a block's low-rank form must retain.
 
@@ -1851,7 +1879,7 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
     # n_semantic stays 0 (the stratified store is only fed by the CPU compress
     # and the finalize_compressed_blocks upload).  It is dropped rather than
     # wired up: full int8 U is higher precision than int4-semantic + fp16-factual.
-    ranks_t = torch.tensor(ranks, device=gpu_device, dtype=torch.long)          # [N]
+    ranks_t = _h2d(ranks, torch.long, gpu_device)                                # [N]
     _col_idx = torch.arange(r_proj, device=gpu_device).unsqueeze(0)             # [1, r_proj]
     rank_mask = (_col_idx < ranks_t.unsqueeze(1)).to(U_fp16.dtype)             # [N, r_proj]
 
@@ -2059,6 +2087,7 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
     # Collect per-block residual selections for one batched pool write below.
     _rk_pos, _rk_val, _rv_pos, _rv_val = [], [], [], []
     _aw_all = None                       # batched residual attention weights, lazily
+    _aw_cpu_all = None                   # their host copy, one transfer (_weights_to_host)
     for i, block in enumerate(blocks_list):
         rel_error_K = rel_error_K_all[i]
         rel_error_V = rel_error_V_all[i]
@@ -2307,8 +2336,7 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
                         _session_boosts[_anchor_key] = (boost_row, n_boosted, _runs)
 
                 if boost_row is not None and n_boosted > 0:
-                    _bt = torch.tensor(boost_row, device=rel_error_K.device,
-                                       dtype=rel_error_K.dtype)
+                    _bt = _h2d(boost_row, rel_error_K.dtype, rel_error_K.device)
                     rel_error_K = rel_error_K * _bt
                     rel_error_V = rel_error_V * _bt
                     _boost_vec = _bt
@@ -2537,7 +2565,13 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
                         _joint_cpu_i = _joint_cpu_i * _np_l.asarray(
                             _boost_row_cpu, dtype=_joint_cpu_i.dtype)
                     if _aw is not None:
-                        _joint_cpu_i = _joint_cpu_i * _aw.float().cpu().numpy().astype(
+                        # One host transfer for every block's weight (was one sync per block).
+                        if _aw_cpu_all is None:
+                            _aw_cpu_all = _weights_to_host(_aw_all)
+                        _aw_h = _aw_cpu_all[i] if _aw_cpu_all is not False else None
+                        if _aw_h is None:
+                            _aw_h = _aw.float().cpu()
+                        _joint_cpu_i = _joint_cpu_i * _aw_h.numpy().astype(
                             _joint_cpu_i.dtype)
                 top_k_J = _select_residual_rows(
                     joint_err, n_max_residual, _cov_frac_batch,
@@ -2786,12 +2820,13 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
                     print(f"[DKV] ANCHOR FP failed: {_fe}", flush=True)
 
         pool.write_blocks_batched(
-            pool_indices=torch.tensor([b.pool_idx for b in blocks_list], device=gpu_device, dtype=torch.long),
+            pool_indices=_h2d([b.pool_idx for b in blocks_list], torch.long, gpu_device),
+            pool_indices_cpu=[b.pool_idx for b in blocks_list],
             U=U_masked[:, :, :_pool_rank].contiguous(),
             V=V_masked[:, :_pool_rank, :].contiguous(),
             anchor_K=torch.stack([b.anchor_kv[0, 0] for b in blocks_list], dim=0),
             anchor_V=torch.stack([b.anchor_kv[0, 1] for b in blocks_list], dim=0),
-            scales=torch.tensor([float(getattr(b, 'scale', 1.0)) for b in blocks_list], device=gpu_device),
+            scales=_h2d([float(getattr(b, 'scale', 1.0)) for b in blocks_list], torch.get_default_dtype(), gpu_device),
             seq_len=T_active,
             res_K_positions=_rk_pos_pad, res_K_values=_rk_val_pad,
             res_V_positions=_rv_pos_pad, res_V_values=_rv_val_pad,

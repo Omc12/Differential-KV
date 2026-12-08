@@ -2609,7 +2609,8 @@ def resid_attn_weights(manager, blocks, k_active_all):
     if not any(ok):
         return out
     dev = k_active_all.device
-    pos = torch.as_tensor(toks_all, device=dev, dtype=torch.long)            # [N,T]
+    pos = torch.as_tensor(toks_all, dtype=torch.long)                        # [N,T]
+    pos = pos.pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else pos.to(dev)
     Hq, D = Q.shape[1], Q.shape[2]
     Hkv = k_active_all.shape[2] // D
     nope = lay in (getattr(manager, "_nope_layers", None) or ())

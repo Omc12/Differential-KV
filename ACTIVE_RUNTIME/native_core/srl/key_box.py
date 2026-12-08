@@ -138,20 +138,22 @@ class KeyBoxTable:
         if not slots:
             return
         self._ensure(max(slots) + 1, int(mn.shape[1]), int(mn.shape[2]))
-        idx = torch.tensor(slots, device=self.device, dtype=torch.long)
+        idx = torch.tensor(slots, dtype=torch.long)
+        idx = (idx.pin_memory().to(self.device, non_blocking=True)
+               if torch.device(self.device).type == "cuda" else idx.to(self.device))
         self.mn[idx] = mn.to(self.device, torch.float16)
         self.mx[idx] = mx.to(self.device, torch.float16)
-        self.valid[idx] = True
+        self.valid.index_fill_(0, idx, True)    # no host sync (x[idx] = True syncs)
         self.n_recorded += len(slots)
         if moments is not None:
             mu, var, logn = moments
             self.mu[idx] = mu.to(self.device, torch.float16)
             self.var[idx] = var.to(self.device, torch.float32)
             self.logn[idx] = logn.to(self.device, torch.float32)
-            self.mvalid[idx] = True
+            self.mvalid.index_fill_(0, idx, True)
             self.n_moments += len(slots)
         else:
-            self.mvalid[idx] = False
+            self.mvalid.index_fill_(0, idx, False)
 
     def invalidate(self, slots) -> None:
         if self.valid is None:
@@ -160,6 +162,17 @@ class KeyBoxTable:
             if 0 <= slots < self.valid.shape[0]:
                 self.valid[slots] = False
                 self.mvalid[slots] = False
+            return
+        if isinstance(slots, (list, tuple)):      # host list: filter on the host, no device sync
+            cap = self.valid.shape[0]
+            keep = [int(s) for s in slots if 0 <= int(s) < cap]
+            if not keep:
+                return
+            idx = torch.tensor(keep, dtype=torch.long)
+            idx = (idx.pin_memory().to(self.device, non_blocking=True)
+                   if torch.device(self.device).type == "cuda" else idx.to(self.device))
+            self.valid.index_fill_(0, idx, False)
+            self.mvalid.index_fill_(0, idx, False)
             return
         idx = torch.as_tensor(slots, device=self.device).long().reshape(-1)
         idx = idx[(idx >= 0) & (idx < self.valid.shape[0])]
@@ -254,8 +267,9 @@ def exact_key_boxes(blocks_list, manager, chunk: Optional[int] = None
         keys = torch.cat([anc.unsqueeze(2).to(act.dtype), act], dim=2)  # [g, H, 1+T, D]
         if mode == "rope":
             n = keys.shape[2]
-            a0 = torch.tensor([int(getattr(b, "anchor_idx", 0) or 0) for b in grp],
-                              device=keys.device, dtype=torch.long)
+            a0 = torch.tensor([int(getattr(b, "anchor_idx", 0) or 0) for b in grp], dtype=torch.long)
+            a0 = (a0.pin_memory().to(keys.device, non_blocking=True)
+                  if keys.device.type == "cuda" else a0.to(keys.device))
             pos = a0.unsqueeze(1) + torch.arange(n, device=keys.device).unsqueeze(0)  # [g, n]
             cos, sin = rot(keys[:, 0], pos)                             # [g, n, rot]
             keys = _apply_rope_single(keys, cos.unsqueeze(1).to(keys.dtype),

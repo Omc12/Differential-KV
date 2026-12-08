@@ -139,11 +139,11 @@ class _KeyCodesMixin:
         from runtime.native_block_pool import quantize_keys_per_channel
         codes, scale, zero = quantize_keys_per_channel(
             key_deltas[:, :write_seq], self.key_bits, self.kq_group)
-        state["kq_codes"][pidx] = 0
+        state["kq_codes"].index_fill_(0, pidx, 0)     # index_fill_: no host sync (x[idx] = scalar syncs)
         state["kq_codes"][pidx, :write_seq] = codes
         g = scale.shape[1]
-        state["kq_scale"][pidx] = 0.0
-        state["kq_zero"][pidx] = 0.0
+        state["kq_scale"].index_fill_(0, pidx, 0.0)
+        state["kq_zero"].index_fill_(0, pidx, 0.0)
         state["kq_scale"][pidx, :g] = scale
         state["kq_zero"][pidx, :g] = zero
 
@@ -220,9 +220,9 @@ class KiviCodec(_KeyCodesMixin, DeltaCodec):
         from runtime.native_block_pool import quantize_values_per_token
         codes, scale, zero = quantize_values_per_token(
             values[:, :write_seq], self.value_bits, self.vq_group)
-        state["vq_codes"][pidx] = 0
-        state["vq_scale"][pidx] = 0.0
-        state["vq_zero"][pidx] = 0.0
+        state["vq_codes"].index_fill_(0, pidx, 0)
+        state["vq_scale"].index_fill_(0, pidx, 0.0)
+        state["vq_zero"].index_fill_(0, pidx, 0.0)
         state["vq_codes"][pidx, :write_seq] = codes
         state["vq_scale"][pidx, :write_seq] = scale
         state["vq_zero"][pidx, :write_seq] = zero
