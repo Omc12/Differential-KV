@@ -3962,6 +3962,18 @@ def apply_dkv_attention_patch(model, kv_manager):
                     v_rep = repeat_kv(v, num_key_value_groups)
 
                     scale = attn_scale
+                    # cuDNN's fused causal attention with its log-sum-exp (DKV_LOCAL_SDPA=cudnn, the default
+                    # on CUDA since 2026-12-08): fp32 accumulation where the manual path below scores, masks and
+                    # normalises in the activation dtype. DKV_LOCAL_SDPA=manual restores that path.
+                    if (q.is_cuda and os.environ.get("DKV_LOCAL_SDPA", "cudnn") == "cudnn"
+                            and (q.shape[-1], q.dtype, q.device) not in _CUDNN_LSE_FAILED):
+                        try:
+                            r = torch.ops.aten._scaled_dot_product_cudnn_attention(
+                                q.contiguous(), k_rep.contiguous(), v_rep.contiguous(), None, True, 0.0,
+                                True, False, scale=float(scale))
+                            return r[0], r[1].reshape(q.shape[0], q.shape[1], q_len_inner).to(q.dtype)
+                        except Exception:                            # noqa: BLE001
+                            _CUDNN_LSE_FAILED.add((q.shape[-1], q.dtype, q.device))
                     scores = torch.matmul(q * scale, k_rep.transpose(-2, -1))
 
                     # Causal mask — use q.dtype to stay in fp16 on MPS
