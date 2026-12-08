@@ -383,6 +383,9 @@ def main():
                          "arm answers, so paired comparisons still hold. "
                          "0 = all.")
     ap.add_argument("--baseline-params", default="{}")
+    ap.add_argument("--shadowkv-path", default="",
+                    help="ShadowKV checkout for --arm shadowkv (run this script with ShadowKV's "
+                         "own interpreter; shadowkv_official.py)")
     ap.add_argument("--thinking", action="store_true",
                     help="let a reasoning model emit its <think> block. OFF by "
                          "default: RULER's per-task budgets (128 tokens for "
@@ -451,6 +454,12 @@ def main():
                         # routing ablation (attend-all is DKV_TOPK_BLOCKS=0)
                         "DKV_TOPK_BLOCKS") if k in os.environ} or None,
            "protocol": "ruler-official-generators"}
+    import shadowkv_official as SK
+    if args.arm in SK.ARMS:
+        # recorded only for ShadowKV, so every earlier store's config still matches
+        cfg["prefill_attn"] = "flash_attn"
+        cfg["shadowkv"] = {"sparse_budget": SK.SPARSE_BUDGET, "rank": SK.RANK, "chunk_size": SK.CHUNK,
+                           "dtype": "bfloat16"}
     # Only when used, so stores written before the option existed still match.
     if args.per_task:
         cfg["per_task"] = args.per_task
@@ -476,10 +485,19 @@ def main():
     gen_tokens = official_gen_tokens()
     sys.path.insert(0, ACTIVE)
     import torch
-    import kv_baselines as KB
-    from run_longbench_cuda import load_plain, derive_stop_ids, strip_prompt_echo, dkv_kv_bytes
+    if args.arm in SK.ARMS:
+        # ShadowKV's own stack (transformers 4.43): DKV's baselines module is not imported here
+        from run_longbench_cuda import derive_stop_ids
+        tok, model, sk_info = SK.load(args.model, args.arm, args.shadowkv_path,
+                                      max_length=max(it["length"] for it in work) + 4096)
+        w = None
+    else:
+        import kv_baselines as KB
+        from run_longbench_cuda import load_plain, derive_stop_ids, strip_prompt_echo, dkv_kv_bytes
 
-    if args.arm == "dkv":
+    if args.arm in SK.ARMS:
+        pass
+    elif args.arm == "dkv":
         os.environ.setdefault("DKV_RSVD_SEED", "1234")
         os.environ.setdefault("DKV_SVD_SEED", "1234")
         cwd = os.getcwd()
@@ -547,6 +565,9 @@ def main():
                     w.clear_session(sid)
                 except Exception:                                # noqa: BLE001
                     pass
+            elif args.arm in SK.ARMS:
+                ids = tok(prompt, return_tensors="pt").input_ids[0].tolist()   # the same ids as the baselines
+                rec = SK.run_item(model, tok, ids, gl, stop_ids)
             else:
                 ids = tok(prompt, return_tensors="pt").input_ids[0].tolist()
                 rec = KB.run_baseline(model, tok, ids, args.arm, "cuda", gl,

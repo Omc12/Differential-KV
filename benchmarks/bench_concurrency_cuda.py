@@ -66,9 +66,12 @@ def run_arm(args):
             os.environ.setdefault("DKV_SVD_SEED", "1234")
             os.chdir(ACTIVE)
             sys.path.insert(0, ACTIVE)
+            # the configuration that ships, as bench_systems_cuda / run_ruler_cuda load it
+            from serving.decode_config import apply_best_decode_defaults
+            apply_best_decode_defaults()
             from serving.hf_dkv_wrapper import DKVHFWrapper
             w = DKVHFWrapper(model_id=args.model,
-                             config={"preset": "mid", "quantization": "nf4"})
+                             config={"preset": "mid", "quantization": args.quant or None})
             w.ensure_loaded()
             tok = w.tokenizer
             rec["dkv_pool_budget_gb"] = args.dkv_pool_gb
@@ -79,7 +82,7 @@ def run_arm(args):
         else:
             from run_longbench_cuda import load_plain
             import kv_baselines as KB
-            tok, model = load_plain(args.model, "nf4", False)
+            tok, model = load_plain(args.model, args.quant, False)
         from context_ladder import build_filler
         base = tok(build_filler(tok, args.ctx + 8192),
                    add_special_tokens=False).input_ids
@@ -111,6 +114,10 @@ def run_arm(args):
                 elif args.arm == "h2o_chunked":
                     past, logits, _, _ = KB._h2o_chunked(
                         model, ids, "cuda", 256, 2048, 512)
+                elif args.arm == "kivi4_chunked":
+                    # KIVI-4 stored for real (4-bit codes, group 32, a 128-token 16-bit window), each
+                    # session its own cache (the tiled variant shares one global cache, so it cannot hold many)
+                    past, logits, _, _ = KB._kivi_chunked(model, ids, "cuda", 1024, group=32, residual=128)
                 else:
                     raise ValueError(args.arm)
                 cur = len(ids)
@@ -175,6 +182,8 @@ def main():
     ap.add_argument("--n-max", type=int, default=32)
     ap.add_argument("--gen", type=int, default=8)
     ap.add_argument("--dkv-pool-gb", type=float, default=9.0)
+    ap.add_argument("--quant", default="nf4",
+                    help="weights for every arm: nf4 (the 12 GB card's default) or '' (16-bit)")
     ap.add_argument("--out", default="")
     ap.add_argument("--report", action="store_true")
     ap.add_argument("--arm", default="")
@@ -191,9 +200,11 @@ def main():
         return run_arm(args)
 
     from checkpoint import ResumableJSONL
-    store = ResumableJSONL(out, config={"model": args.model, "ctx": args.ctx,
-                                        "n_max": args.n_max, "gen": args.gen,
-                                        "dkv_pool_gb": args.dkv_pool_gb})
+    ccfg = {"model": args.model, "ctx": args.ctx, "n_max": args.n_max, "gen": args.gen,
+            "dkv_pool_gb": args.dkv_pool_gb}
+    if args.quant != "nf4":
+        ccfg["quant"] = args.quant            # only when changed: earlier stores' configs still match
+    store = ResumableJSONL(out, config=ccfg)
     done = store.load_done()
     tmp = tempfile.mkdtemp(prefix="dkv-conc-")
     for arm in args.arms:
@@ -207,7 +218,7 @@ def main():
             subprocess.run([sys.executable, os.path.abspath(__file__), "--arm", arm,
                             "--model", args.model, "--ctx", str(args.ctx),
                             "--n-max", str(args.n_max), "--gen", str(args.gen),
-                            "--dkv-pool-gb", str(args.dkv_pool_gb),
+                            "--dkv-pool-gb", str(args.dkv_pool_gb), "--quant", args.quant,
                             "--point-json", pj], cwd=REPO, timeout=args.timeout)
         except subprocess.TimeoutExpired:
             pass

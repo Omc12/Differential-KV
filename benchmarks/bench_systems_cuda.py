@@ -68,13 +68,21 @@ def run_point(args) -> Dict[str, Any]:
     import torch
     from context_ladder import build_filler
     import kivi_official as KO
-    # KIVI's arms run under KIVI's own stack (--kivi-python), where DKV's
-    # baselines module need not import.
-    KB = None if args.arm in KO.ARMS else importlib.import_module("kv_baselines")
+    import shadowkv_official as SK
+    # KIVI's and ShadowKV's arms run under their own stacks (--kivi-python,
+    # --shadowkv-python), where DKV's baselines module need not import.
+    KB = (None if args.arm in KO.ARMS or args.arm in SK.ARMS
+          else importlib.import_module("kv_baselines"))
 
     res: Dict[str, Any] = {"arm": args.arm, "ctx": args.ctx}
     if args.arm in KO.ARMS:
         tok, model, info = KO.load(args.model, args.arm, args.kivi_path)
+        res.update(info)
+        w = None
+    elif args.arm in SK.ARMS:
+        # buffers sized to the prompt (build_filler's ~ctx tokens) plus the decode, as ShadowKV sizes them
+        tok, model, info = SK.load(args.model, args.arm, args.shadowkv_path,
+                                   max_length=args.ctx + args.gen + 2048)
         res.update(info)
         w = None
     elif args.arm == "dkv":
@@ -90,6 +98,14 @@ def run_point(args) -> Dict[str, Any]:
                          config={"preset": args.preset,
                                  "quantization": args.quant or None})
         w.ensure_loaded()
+        if args.no_stop:
+            # decode exactly --gen tokens, as kivi_official (min_new_tokens) and the in-process baselines
+            # (no stop ids) already do: the wrapper's one stop test is `next_id in self.stop_token_ids`
+            # (hf_dkv_wrapper.generate); the ids stay iterable for anything else that reads them
+            class _NoStop(set):
+                def __contains__(self, x):
+                    return False
+            w.stop_token_ids = _NoStop(w.stop_token_ids)
         tok, model = w.tokenizer, None
         os.chdir(cwd)
     else:
@@ -102,7 +118,8 @@ def run_point(args) -> Dict[str, Any]:
     res["ctx_actual"] = len(ids)
     bparams = json.loads(args.baseline_params)
     K = args.gen
-    ko_call = KO.make_call(model, ids) if args.arm in KO.ARMS else None
+    ko_call = (KO.make_call(model, ids) if args.arm in KO.ARMS
+               else SK.make_call(model, ids) if args.arm in SK.ARMS else None)
 
     def _call(n_tokens: int) -> Dict[str, Any]:
         """ONE generate of n_tokens; TTFT and the decode rate both come from it.
@@ -165,7 +182,7 @@ def run_point(args) -> Dict[str, Any]:
         return out
 
     if ko_call is not None:
-        _call = ko_call                       # kivi_official.py: the same protocol
+        _call = ko_call                       # kivi_official.py / shadowkv_official.py: the same protocol
 
     reps = []
     for rep in range(args.reps + 1):          # +1: first is warmup, discarded
@@ -258,6 +275,9 @@ def main():
     ap.add_argument("--contexts", type=int, nargs="+", default=[8192, 16384, 32768])
     ap.add_argument("--gen", type=int, default=32)
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--no-stop", action="store_true",
+                    help="DKV decodes exactly --gen tokens (EOS is not a stop), as the KIVI, ShadowKV "
+                         "and in-process baseline arms always do; for long --gen runs")
     ap.add_argument("--chunk", type=int, default=1024)
     ap.add_argument("--baseline-params", default='{"budget": 2016, "window": 32}')
     ap.add_argument("--out", default="")
@@ -268,6 +288,11 @@ def main():
                     help="interpreter for the kivi4/kivi2/dense_fa arms (KIVI's own "
                          "stack; kivi_official.py). Default: this one")
     ap.add_argument("--kivi-path", default="", help="KIVI checkout (github.com/jy-yuan/KIVI)")
+    ap.add_argument("--shadowkv-python", default="",
+                    help="interpreter for the shadowkv/shadowkv_cpu arms (ShadowKV's own "
+                         "stack; shadowkv_official.py). Default: this one")
+    ap.add_argument("--shadowkv-path", default="",
+                    help="ShadowKV checkout (github.com/ByteDance-Seed/ShadowKV), kernels built")
     ap.add_argument("--arm", default="")
     ap.add_argument("--ctx", type=int, default=0)
     ap.add_argument("--point-json", default="")
@@ -311,6 +336,8 @@ def main():
            # merge into, or resume from, a low-rank exact store.
            "dkv_env": {k: v for k, v in sorted(os.environ.items())
                        if k.startswith("DKV_")} or None}
+    if args.no_stop:
+        cfg["no_stop"] = True                 # only when set: earlier stores' configs still match
     store = ResumableJSONL(out, config=cfg)
     done = store.load_done()
     latest = store.load_latest()
@@ -335,18 +362,22 @@ def main():
             pj = os.path.join(tmp, f"{arm}_{ctx}.json")
             # One child per point: an OOM must not poison the arms after it.
             from kivi_official import ARMS as _KO_ARMS
-            py = (args.kivi_python or sys.executable) if arm in _KO_ARMS else sys.executable
+            from shadowkv_official import ARMS as _SK_ARMS
+            py = ((args.kivi_python or sys.executable) if arm in _KO_ARMS
+                  else (args.shadowkv_python or sys.executable) if arm in _SK_ARMS else sys.executable)
             cmd = [py, os.path.abspath(__file__),
                    "--model", args.model, "--arm", arm, "--ctx", str(ctx),
                    "--preset", args.preset, "--quant", args.quant,
                    "--gen", str(args.gen), "--reps", str(args.reps),
+                   *(["--no-stop"] if args.no_stop else []),
                    "--chunk", str(args.chunk),
                    "--baseline-params", args.baseline_params,
                    "--kivi-path", args.kivi_path,
+                   "--shadowkv-path", args.shadowkv_path,
                    "--point-json", pj]
             print(f"  running {key} ...", flush=True)
             try:
-                p = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True,
+                p = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                    timeout=args.timeout)
                 full = p.stderr or ""
                 # keep the error lines (a C++ trace puts its message above 30 frames) plus the tail, and the
