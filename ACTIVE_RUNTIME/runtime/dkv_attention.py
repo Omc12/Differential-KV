@@ -2951,6 +2951,31 @@ def _exact_lean() -> bool:
     return v == "1"
 
 
+_CUDNN_LSE_FAILED = set()    # (head_dim, dtype, device) where cuDNN's attention raised: efficient from then on
+
+
+def _attend_with_lse(q, k, v, scale):
+    """Non-causal attention returning (out, lse [B, H, >=Q]) for the log-sum-exp merge of history tiles.
+
+    cuDNN's fused attention first (DKV_HIST_SDPA=cudnn, the default on CUDA since 2026-12-08), else the
+    memory-efficient kernel (DKV_HIST_SDPA=efficient, the previous path). Same softmax, same lse up to float
+    rounding (Qwen2.5-3B tile shapes: output 1.2e-4 relative, lse 2e-6); cuDNN is 1.25-1.5x faster on the
+    RTX 4070 SUPER at those shapes. A shape or build cuDNN rejects falls back to the efficient kernel.
+    PyTorch's flash kernel also returns the lse but is not built on Windows.
+    """
+    key = (q.shape[-1], q.dtype, q.device)
+    if (q.is_cuda and key not in _CUDNN_LSE_FAILED
+            and os.environ.get("DKV_HIST_SDPA", "cudnn") == "cudnn"):
+        try:
+            r = torch.ops.aten._scaled_dot_product_cudnn_attention(
+                q, k, v, None, True, 0.0, False, False, scale=scale)
+            return r[0], r[1].reshape(q.shape[0], q.shape[1], -1)
+        except Exception:                                    # noqa: BLE001
+            _CUDNN_LSE_FAILED.add(key)
+    o, l = torch.ops.aten._scaled_dot_product_efficient_attention(q, k, v, None, True, scale=scale)[:2]
+    return o, l
+
+
 def _dense_history_attend_tiled(chunk_q, dense_blocks, cos_all, sin_all, groups,
                                 scale, tile_tokens=None):
     """Exact-prefill history attention over raw (uncompressed) blocks, a tile
@@ -3002,9 +3027,8 @@ def _dense_history_attend_tiled(chunk_q, dense_blocks, cos_all, sin_all, groups,
         pt = _to_device_positions(pos, dev)
         k_t = _rope_history_k(k_t, cos_all[0, pt].unsqueeze(0).unsqueeze(1),
                               sin_all[0, pt].unsqueeze(0).unsqueeze(1))
-        o, l = torch.ops.aten._scaled_dot_product_efficient_attention(
-            qf, k_t.to(qf.dtype).contiguous(), v_t.to(qf.dtype).contiguous(),
-            None, True, scale=float(scale))[:2]
+        o, l = _attend_with_lse(qf, k_t.to(qf.dtype).contiguous(), v_t.to(qf.dtype).contiguous(),
+                                float(scale))
         outs.append(o.float())
         lses.append(l[..., :g * Q].float())
         del k_t, v_t
