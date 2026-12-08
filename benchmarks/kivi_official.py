@@ -18,6 +18,13 @@ generate() entry, one timestamp per emitted token after a device sync (a Stoppin
 once per token after sampling), TTFT = t[0] - t0, decode/s = (n-1) / (t[-1] - t[0]). EOS is
 suppressed (min_new_tokens) so every arm decodes the same count. kv_physical_gb is the bytes of
 every tensor in the returned cache.
+
+Prefill computes logits for the last position only (last_token_logits), as transformers >= 4.45
+does in generate and as the DKV arm does: transformers 4.43 (this stack) projects every prompt
+position to the vocabulary and upcasts it to fp32, 62.6 GiB at 128k on Llama-3.1 (Dec 8 A100 run:
+dense_fa OOMed there, and that buffer sat in every dense/KIVI peak). KIVI's flash path takes a 2D
+mask only when config._flash_attn_2_enabled is set (the transformers 4.36 flag its code checks);
+unset, it builds a 4D causal mask, 64 GiB at 128k, so it is set here.
 """
 from __future__ import annotations
 
@@ -30,6 +37,15 @@ ARMS = ("kivi4", "kivi2", "dense_fa")
 GROUP, RESIDUAL = 32, 128
 
 
+def last_token_logits(model):
+    """Project only the last position to the vocabulary: generate reads logits[:, -1] and nothing else."""
+    def pre(_mod, args):
+        h = args[0]
+        return (h[:, -1:, :], *args[1:]) if h.dim() == 3 and h.shape[1] > 1 else None
+    model.lm_head.register_forward_pre_hook(pre)
+    return model
+
+
 def load(model_id: str, arm: str, kivi_path: str):
     import torch
     from transformers import AutoTokenizer, LlamaConfig
@@ -39,7 +55,7 @@ def load(model_id: str, arm: str, kivi_path: str):
         model = AutoModelForCausalLM.from_pretrained(
             model_id, torch_dtype=torch.float16, attn_implementation="flash_attention_2",
             low_cpu_mem_usage=True).cuda().eval()
-        return tok, model, {"backend": "hf_flash_attention_2"}
+        return tok, last_token_logits(model), {"backend": "hf_flash_attention_2", "last_token_logits": True}
     if not kivi_path or not os.path.isdir(kivi_path):
         raise RuntimeError(f"KIVI checkout not found at {kivi_path!r} (--kivi-path)")
     for p in (kivi_path, os.path.join(kivi_path, "quant")):
@@ -52,10 +68,12 @@ def load(model_id: str, arm: str, kivi_path: str):
     cfg.group_size = GROUP
     cfg.residual_length = RESIDUAL
     cfg.use_flash = True                         # KIVI asserts it: its only supported path
+    cfg._flash_attn_2_enabled = True             # its flash path's 2D mask (else a 4D seq x seq mask)
     model = LlamaForCausalLM_KIVI.from_pretrained(
         model_id, config=cfg, torch_dtype=torch.float16, low_cpu_mem_usage=True).cuda().eval()
-    return tok, model, {"backend": "kivi_official", "bits": bits, "group_size": GROUP,
-                        "residual_length": RESIDUAL}
+    model.config._flash_attn_2_enabled = True    # from_pretrained may rebuild the config
+    return tok, last_token_logits(model), {"backend": "kivi_official", "bits": bits, "group_size": GROUP,
+                                           "residual_length": RESIDUAL, "last_token_logits": True}
 
 
 def _cache_bytes(pkv) -> int:
