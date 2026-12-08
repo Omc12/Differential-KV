@@ -45,6 +45,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import statistics
 import sys
 import time
@@ -347,7 +348,17 @@ def main():
             try:
                 p = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True,
                                    timeout=args.timeout)
-                err = (p.stderr or "")[-300:]
+                full = p.stderr or ""
+                # keep the error lines (a C++ trace puts its message above 30 frames) plus the tail, and the
+                # whole stderr next to --out for anything else
+                heads = [ln for ln in full.splitlines()
+                         if re.search(r"(Error|error:|what\(\)|Exception raised|Assertion)", ln)][:8]
+                err = "\n".join(heads) + "\n...\n" + full[-300:]
+                if full:
+                    d = os.path.splitext(out)[0] + "_stderr"
+                    os.makedirs(d, exist_ok=True)
+                    with open(os.path.join(d, f"{arm}_{ctx}.txt"), "w", encoding="utf-8") as f:
+                        f.write(full)
             except subprocess.TimeoutExpired:
                 err = f"timeout after {args.timeout:.0f} s (paging?)"
             if os.path.exists(pj):
