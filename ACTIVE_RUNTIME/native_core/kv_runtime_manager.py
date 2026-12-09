@@ -880,8 +880,22 @@ class KVRuntimeManager:
                     self._pool_budget_source = f"DKV_POOL_BUDGET_GB={_explicit_gb}"
                 elif not hasattr(self, "_pool_budget_source"):
                     self._pool_budget_source = "8 GB fallback"
+            # An explicit DKV_POOL_BUDGET_GB IS the budget, not only a ceiling on
+            # the estimate above (32k tokens x 6 sessions): min() made it unable
+            # to raise max_blocks, so a 128k multi-session run (bench_concurrency
+            # --dkv-pool-gb 60 on an 80 GB A100) stopped at 2 sessions on
+            # "reached its absolute maximum limit of 8937 blocks" with ~55 GB of
+            # VRAM free. The pool is lazy, so a larger budget allocates nothing
+            # until sessions fill it. Unset, the sizing is unchanged.
+            _explicit_ok = False
+            if _explicit_gb is not None:
+                try:
+                    _explicit_ok = float(_explicit_gb) > 0
+                except ValueError:
+                    pass
             pool_budget_bytes = max(
-                128 * 1024 ** 2, min(_ceiling_bytes, pool_budget_bytes)
+                128 * 1024 ** 2,
+                _ceiling_bytes if _explicit_ok else min(_ceiling_bytes, pool_budget_bytes),
             )
         
         min_blocks = 2048 if self.serving_mode == "lightweight" else (4096 if self.serving_mode == "balanced" else 8000)
