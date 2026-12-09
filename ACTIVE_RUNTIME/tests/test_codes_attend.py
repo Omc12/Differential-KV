@@ -342,3 +342,44 @@ def test_static_attend_matches_fused_and_replays(H, G, D, RD):
         torch.cuda.synchronize()
         err = (gout.float() - ref(bi, L).float()).abs().max().item()
         assert err < 2e-2, (n, L, err)
+
+
+@pytest.mark.parametrize("H,G,D,RD", [(8, 3, 128, 128), (2, 6, 128, 64)])
+def test_static_attend_dead_slots_read_nothing(H, G, D, RD):
+    """Slots past the live count hold -1 (lean_decode's cleared entries). The
+    kernel must not read through them: the retest pods (Dec 9, H100 and A100)
+    faulted with an illegal address at 32k+ wherever routing left dead slots,
+    from the anchor row at AKV[-1] and SEQ[-1]. Here the row and entry just
+    before the pool's tables are NaN / huge, so any such read poisons the
+    output."""
+    from native_core.sparse_decode.codes_attend import codes_fused_attend, codes_static_attend
+    P, T, CAP, W = 24, 256, 16, 64
+    seq = torch.randint(1, T + 1, (P,))
+    anc = torch.arange(P) * (T + 1) + 3
+    pool = _make_pool(P, T, H, D, seq, anc, seed=3)
+    big = torch.full((P + 1, *pool.anchors_KV.shape[1:]), float("nan"),
+                     device="cuda", dtype=pool.anchors_KV.dtype)
+    big[1:] = pool.anchors_KV
+    pool.anchors_KV = big[1:]
+    sbig = torch.full((P + 1,), 1 << 30, dtype=pool.seq_lens.dtype, device="cuda")
+    sbig[1:] = pool.seq_lens
+    pool.seq_lens = sbig[1:]
+    cos, sin = _rope_tables(P * (T + 1) + 64, RD)
+    cos, sin = cos.unsqueeze(0), sin.unsqueeze(0)
+    g = torch.Generator(device="cuda").manual_seed(7)
+    q = torch.randn(1, H * G, 1, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    wk = torch.randn(H, W, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    wv = torch.randn(H, W, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    n, L = 5, 40
+    bi = torch.randperm(P, generator=torch.Generator().manual_seed(1))[:n].to(torch.int32).cuda()
+    slots = torch.full((CAP,), -1, dtype=torch.int32, device="cuda")
+    anchors = torch.zeros(CAP, dtype=torch.int32, device="cuda")
+    slots[:n] = bi
+    anchors[:n] = anc.cuda()[bi.long()].to(torch.int32)
+    count = torch.full((1,), n, dtype=torch.int32, device="cuda")
+    wlen = torch.full((1,), L, dtype=torch.int32, device="cuda")
+    out = codes_static_attend(q, pool, slots, anchors, count, cos, sin, wk, wv, wlen, G, None)
+    ref = codes_fused_attend(q, pool, bi, anc.cuda()[bi.long()], cos, sin,
+                             wk.unsqueeze(0), wv.unsqueeze(0), L, G, None)
+    assert torch.isfinite(out.float()).all()
+    assert (out.float() - ref.float()).abs().max().item() < 2e-2

@@ -2159,6 +2159,9 @@ class KVRuntimeManager:
         _qres = getattr(self, "_qres", None)
         if _qres:
             _qres.pop(session_id, None)
+        _qh = getattr(self, "_qres_host", None)      # its host-side positions (resid_attn_weights)
+        if _qh:
+            _qh.pop(session_id, None)
         # Drop the coarse shadow first. Its blocks hold pool slots keyed to a
         # session id nothing else will ever ask about, so missing this leaks the
         # whole coarse pool for the lifetime of the process.

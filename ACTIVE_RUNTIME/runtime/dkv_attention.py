@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import math
+import numpy as np
 import os
 import threading
 from typing import Optional, Tuple, Dict, NamedTuple
@@ -2701,6 +2702,41 @@ def _resid_attn_weights_vec(manager, k_active_all, toks_all, ok, Q, P, scale, ro
     return out
 
 
+def _host_to(a, dev):
+    """A host int64 array onto `dev` without draining the stream (pinned, non-blocking)."""
+    t = torch.from_numpy(np.ascontiguousarray(a, dtype=np.int64))
+    return t.pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else t.to(dev)
+
+
+def _qres_positions_host(manager, sid, lay, P):
+    """Host copy (int64 numpy) of layer `lay`'s sampled query positions, or None.
+
+    Every layer of the session comes over in ONE transfer on the first call, and
+    is reused while the store still holds that same position tensor (a new
+    sample replaces the tensor, so a stale copy is never returned). Cleared with
+    the session (KVRuntimeManager.clear_session)."""
+    if os.environ.get("DKV_RESID_ATTN_HOST_POS", "1") == "0":
+        return None
+    cache = getattr(manager, "_qres_host", None)
+    if cache is None:
+        cache = manager._qres_host = {}
+    hit = cache.get(sid, {}).get(lay)
+    if hit is not None and hit[0] is P:
+        return hit[1]
+    ents = {l: e for l, e in (getattr(manager, "_qres", None) or {}).get(sid, {}).items() if e is not None}
+    if lay not in ents or ents[lay][1] is not P:
+        return None
+    lays = list(ents)
+    flat = torch.cat([ents[l][1].reshape(-1).to(torch.int64) for l in lays]).cpu().numpy()
+    out, o = {}, 0
+    for l in lays:
+        n = ents[l][1].numel()
+        out[l] = (ents[l][1], flat[o:o + n])
+        o += n
+    cache[sid] = out
+    return out[lay][1]
+
+
 def resid_attn_weights(manager, blocks, k_active_all):
     """resid_attn_weight for every block of one compress call, same results.
 
@@ -2759,10 +2795,27 @@ def resid_attn_weights(manager, blocks, k_active_all):
     nope = lay in (getattr(manager, "_nope_layers", None) or ())
     Pd = P.to(dev)
     vis = pos.unsqueeze(1) <= Pd.view(1, -1, 1)                              # [N,M,T]
-    rows = vis.any(2)                                                        # [N,M]
-    rows_cpu = rows.cpu()                                                    # host sync 1
-    nz = rows.nonzero()                                                      # [R,2] block-major
-    counts = rows_cpu.sum(1).tolist()
+    # Which sampled queries see which rows depends only on positions, and the
+    # sample's positions are fixed by the boundary: with them on the host
+    # (_qres_positions_host, one transfer per session) the row lists, counts and
+    # seen-row lists below are host arithmetic, not four syncs per batch. The
+    # same integers either way, so the same rows are gathered.
+    P_np = _qres_positions_host(manager, sid, lay, P)
+    cnt_np = None
+    if P_np is not None:
+        # Without forming [N, M, T]: query m sees some row of block i iff it is at
+        # or past the block's first position, and row t's count is the number of
+        # query positions >= pos[t] (a binary search on the sorted positions).
+        pos_np = np.asarray(toks_all, dtype=np.int64)                        # [N,T]
+        rows_np = P_np[None, :] >= pos_np.min(1)[:, None]                    # [N,M]
+        counts = rows_np.sum(1).tolist()
+        nz = _host_to(np.nonzero(rows_np)[1], dev)                            # block-major rows
+        cnt_np = P_np.shape[0] - np.searchsorted(np.sort(P_np), pos_np, side="left")   # [N,T]
+    else:
+        rows = vis.any(2)                                                    # [N,M]
+        rows_cpu = rows.cpu()                                                # host sync 1
+        nz = rows.nonzero()[:, 1]                                            # block-major
+        counts = rows_cpu.sum(1).tolist()
     # Converted once (was after each block's row gather: the same values).
     Qf = Q.to(dev).float()
     nvis = ~vis
@@ -2776,7 +2829,7 @@ def resid_attn_weights(manager, blocks, k_active_all):
     c0, kg = -G, None
     for i in range(n):
         c = int(counts[i])
-        idx = nz[offs:offs + c, 1]
+        idx = nz[offs:offs + c]
         offs += c
         if not ok[i] or c == 0:
             continue
@@ -2816,14 +2869,19 @@ def resid_attn_weights(manager, blocks, k_active_all):
     # (elementwise; only each block's mean over its seen rows stays per block).
     W = torch.stack([psum[i] for i in live]) / cnt.clamp(min=1)
     pos_mask = cnt > 0                                                       # [L,T]
-    pm_cpu = pos_mask.cpu()                                                  # host sync 2
-    pm_nz = pos_mask.nonzero()
-    pm_counts = pm_cpu.sum(1).tolist()
+    if cnt_np is not None:
+        pm_np = cnt_np[live] > 0
+        pm_counts = pm_np.sum(1).tolist()
+        pm_nz = _host_to(np.nonzero(pm_np)[1], dev)
+    else:
+        pm_cpu = pos_mask.cpu()                                              # host sync 2
+        pm_nz = pos_mask.nonzero()[:, 1]
+        pm_counts = pm_cpu.sum(1).tolist()
     offs = 0
     means = []
     for j in range(len(live)):
         c = int(pm_counts[j])
-        sel = pm_nz[offs:offs + c, 1]
+        sel = pm_nz[offs:offs + c]
         offs += c
         means.append(W[j].index_select(0, sel).mean())
     W = W / torch.stack(means).clamp(min=1e-12).unsqueeze(1)

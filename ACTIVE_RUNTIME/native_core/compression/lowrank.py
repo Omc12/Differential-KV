@@ -2124,7 +2124,9 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
         med_K_all = torch.zeros(N_blocks, device=gpu_device)
         med_V_all = torch.zeros(N_blocks, device=gpu_device)
     # One batched device→host transfer for every block's medians (was N).
-    _meds_cpu = torch.stack((med_K_all, med_V_all), dim=1).float().cpu()   # [N, 2]
+    # To the host with the joint score below (one transfer, not two).
+    _meds_gpu = torch.stack((med_K_all, med_V_all), dim=1).float()      # [N, 2]
+    _meds_cpu = None
 
     # Energy a block LOST to a shared basis, per block. This is a new error
     # source the shared-basis change introduces, and residuals are the thing
@@ -2191,8 +2193,40 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
         if _v_gain is not None:
             _eV_bal_all = error_V_all * _v_gain.to(error_V_all.dtype).view(-1, 1)
         _joint_all_gpu = torch.sqrt(error_K_all.float() ** 2 + _eV_bal_all.float() ** 2)
-        if _run_atomic_enabled():
-            _joint_all_cpu = _joint_all_gpu.cpu().numpy()
+    _aw_all = None                       # batched residual attention weights, lazily
+    _aw_cpu_all = None                   # their host copy, one transfer (_weights_to_host)
+    from runtime.native_block_pool import resid_attn_enabled as _rae
+    if _fast_res and _rae():
+        # On the fast path the weights are made here rather than at the first
+        # ranked block, so that they reach the host in the same transfer as the
+        # medians and the joint score: ONE sync for all three (was three). Same
+        # call on the same keys; the loop below finds them made.
+        try:
+            from runtime.dkv_attention import resid_attn_weights
+            _aw_all = resid_attn_weights(manager, blocks_list, stacked_k[:, :T_active])
+            if _aw_all is None:
+                _aw_all = False
+        except Exception as _awe:                    # noqa: BLE001
+            if os.environ.get("DKV_DBG_RESIDUAL_ERRORS") == "1":
+                print(f"[DKV] resid-attn weights failed: {_awe}", flush=True)
+            _aw_all = False
+    _want_joint = _joint_all_gpu is not None and _run_atomic_enabled()
+    _aw_live = ([j for j, a in enumerate(_aw_all) if a is not None]
+                if isinstance(_aw_all, (list, tuple)) else [])
+    _flat = torch.cat([_meds_gpu.reshape(-1)]
+                      + ([_joint_all_gpu.reshape(-1)] if _want_joint else [])
+                      + [_aw_all[j].float().reshape(-1) for j in _aw_live]).cpu()
+    _o = _meds_gpu.numel()
+    _meds_cpu = _flat[:_o].view(_meds_gpu.shape)
+    if _want_joint:
+        _joint_all_cpu = _flat[_o:_o + _joint_all_gpu.numel()].numpy().reshape(_joint_all_gpu.shape)
+        _o += _joint_all_gpu.numel()
+    if isinstance(_aw_all, (list, tuple)):           # what _weights_to_host would give
+        _aw_cpu_all = [None] * len(_aw_all)
+        for j in _aw_live:
+            _n = _aw_all[j].numel()
+            _aw_cpu_all[j] = _flat[_o:_o + _n].view(_aw_all[j].shape)
+            _o += _n
     # Fast path, per block: the selected order (host int64 array; None = no
     # residual, "gpu" = decided on the device after the loop), whether the
     # threshold applies (False: store-everything), and the boost row / weight
@@ -2205,8 +2239,6 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
 
     # Collect per-block residual selections for one batched pool write below.
     _rk_pos, _rk_val, _rv_pos, _rv_val = [], [], [], []
-    _aw_all = None                       # batched residual attention weights, lazily
-    _aw_cpu_all = None                   # their host copy, one transfer (_weights_to_host)
     # Who reads the int8-exact reconstruction in the loop: correction residuals and telemetry only.
     _need_int8_recon = (not _exact_keys_enabled(gpu_device)
                         or os.environ.get("DKV_TELEMETRY", "0") == "1")

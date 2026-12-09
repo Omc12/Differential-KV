@@ -225,6 +225,16 @@ if HAS_TRITON:
         sp = tl.program_id(2)
         p = tl.load(BIDX + n).to(tl.int64)
         apos = tl.load(APOS + n).to(tl.int64)
+        if HAS_CNT:
+            # A dead slot (past the count, or a cleared -1) must not index the
+            # tables: p = -1 read AKV[-1] and SEQ[-1], before the buffers --
+            # an illegal address on the Dec 9 H100/A100 retest pods at 32k+.
+            # It reads block 0 instead and is weighed to nothing below.
+            live = (n < tl.load(NCNT)) & (p >= 0)
+            p = tl.where(live, p, 0)
+            apos = tl.where(live, apos, 0)
+        else:
+            live = n >= 0
         if SEQ_BY_POOL:
             seq = tl.load(SEQ + p).to(tl.int32)
         else:
@@ -236,10 +246,7 @@ if HAS_TRITON:
         # between replays. A slot past the count attends no rows and no anchor:
         # m = -inf, l = 0, acc = 0, which every merge weighs to nothing.
         if HAS_CNT:
-            live = n < tl.load(NCNT)
             hi = tl.where(live, hi, lo)
-        else:
-            live = n >= 0
 
         HALF: tl.constexpr = RD // 2
         QB: tl.constexpr = HALF // 2

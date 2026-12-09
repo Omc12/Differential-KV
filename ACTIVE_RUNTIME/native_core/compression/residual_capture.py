@@ -35,6 +35,60 @@ _PROSE_PUNCT = ('.', ',', ';', '?', '!', ':', '"', "'", '(', ')', '[', ']',
                 '{', '}')
 
 
+from functools import lru_cache as _lru_cache
+
+
+class _Feat(tuple):
+    """What the passes below ask of one token string, computed once per distinct
+    string (_feat). Every field is the exact expression the passes used to
+    evaluate inline, so the results are the same; only the repeated work goes."""
+    __slots__ = ()
+    sc = property(lambda t: t[0])           # s.strip()
+    has_digit = property(lambda t: t[1])    # any digit in sc
+    is_core = property(lambda t: t[2])
+    is_prose = property(lambda t: t[3])
+    alnum_any = property(lambda t: t[4])    # any alnum in sc
+    owner_ok = property(lambda t: t[5])     # sc and sc[0].isupper() and sc.lower() not a stopword
+    glue_alpha = property(lambda t: t[6])   # s and not s[0].isspace() and sc.isalpha()
+    lead_space = property(lambda t: t[7])   # s[:1].isspace()
+    has_nl = property(lambda t: t[8])       # '\n' in s
+    is_sep = property(lambda t: t[9])       # sc in ('|', '&')
+    prose_word = property(lambda t: t[10])  # sc.isalpha() and sc.islower() and len(sc) >= 3
+    punct = property(lambda t: t[11])       # sc in _PROSE_PUNCT
+    sent_break = property(lambda t: t[12])  # '\n' in s or sc in ('.', '!', '?', ';', ':')
+    stop_or_short = property(lambda t: t[13])  # sc.lower() in stopwords or len(sc) <= 2
+
+
+@_lru_cache(maxsize=1 << 17)
+def _feat(s):
+    sc = s.strip()
+    has_digit = any(c.isdigit() for c in sc)
+    is_upper = sc.isupper() and sc.isalpha() and len(sc) >= 2
+    is_core = has_digit or is_upper or sc == '-' or sc == '_'
+    if not sc:
+        is_prose = True
+    elif sc in _PROSE_PUNCT:
+        is_prose = True
+    elif sc.isalpha() and (sc.islower() or (sc.istitle() and len(sc) > 1)):
+        is_prose = True
+    else:
+        is_prose = False
+    low = sc.lower()
+    return _Feat((
+        sc, has_digit, is_core, is_prose,
+        any(c.isalnum() for c in sc),
+        bool(sc) and sc[0].isupper() and low not in _OWNER_STOPWORDS,
+        bool(s) and not s[0].isspace() and sc.isalpha(),
+        s[:1].isspace(),
+        '\n' in s,
+        sc in ('|', '&'),
+        sc.isalpha() and sc.islower() and len(sc) >= 3,
+        sc in _PROSE_PUNCT,
+        ('\n' in s) or (sc in ('.', '!', '?', ';', ':')),
+        low in _OWNER_STOPWORDS or len(sc) <= 2,
+    ))
+
+
 def _idf_weight(tid, counts, total_tokens):
     count = counts.get(tid, 1) if counts else 1
     idf = math.log(max(total_tokens, 2) / (count + 0.1))
@@ -59,12 +113,13 @@ def _detect_table_rows(tok_strs):
        carry >= 2 digit tokens, and are not prose-dominated; the line above
        the run (header) joins."""
     S = len(tok_strs)
+    F = [_feat(t) for t in tok_strs]
     marked = [0.0] * S
     lines = []
     line = []
     for i in range(S):
         line.append(i)
-        if '\n' in tok_strs[i]:
+        if F[i][8]:                                   # has_nl
             lines.append(line)
             line = []
     if line:
@@ -73,10 +128,10 @@ def _detect_table_rows(tok_strs):
     def _sep_rule(ln):
         if len(ln) < 3:
             return False
-        seps = sum(1 for i in ln if tok_strs[i].strip() in ('|', '&'))
+        seps = sum(1 for i in ln if F[i][9])           # is_sep
         if seps < 2:
             return False
-        first = tok_strs[ln[0]].strip()
+        first = F[ln[0]][0]
         return (first.startswith('|') or first.startswith('&')
                 or '\\\\' in tok_strs[ln[-1]]
                 or (seps >= 3 and seps * 12 >= len(ln)))
@@ -87,18 +142,18 @@ def _detect_table_rows(tok_strs):
         n_digit = 0
         n_prose = 0
         for i in ln:
-            sc = tok_strs[i].strip()
-            if any(c.isdigit() for c in sc):
+            f = F[i]
+            if f[1]:                                  # has_digit
                 n_digit += 1
-            elif sc.isalpha() and sc.islower() and len(sc) >= 3:
+            elif f[10]:                               # prose_word
                 n_prose += 1
         if n_digit < 2 or 2 * n_digit < n_prose:
             return False
         for i in reversed(ln):
-            sc = tok_strs[i].strip()
-            if not sc or all(not c.isalnum() for c in sc):
+            f = F[i]
+            if not f[0] or not f[4]:                  # empty, or no alnum
                 continue
-            return any(c.isdigit() for c in sc)
+            return f[1]
         return False
 
     # Tiered marking: separator-rule lines (explicit tables) carry weight
@@ -179,20 +234,9 @@ def compute_boost_multipliers(tok_strs, tids, counts, total_tokens,
         return None, 0
 
     S = len(tok_strs)
-    is_core, is_prose = [], []
-    for s in tok_strs:
-        sc = s.strip()
-        has_digit = any(c.isdigit() for c in sc)
-        is_upper = sc.isupper() and sc.isalpha() and len(sc) >= 2
-        is_core.append(has_digit or is_upper or sc == '-' or sc == '_')
-        if not sc:
-            is_prose.append(True)
-        elif sc in _PROSE_PUNCT:
-            is_prose.append(True)
-        elif sc.isalpha() and (sc.islower() or (sc.istitle() and len(sc) > 1)):
-            is_prose.append(True)
-        else:
-            is_prose.append(False)
+    F = [_feat(t) for t in tok_strs]
+    is_core = [f[2] for f in F]
+    is_prose = [f[3] for f in F]
 
     segments, in_seg = [], False
     for i in range(S):
@@ -218,11 +262,20 @@ def compute_boost_multipliers(tok_strs, tids, counts, total_tokens,
     except ValueError:
         boost_rare = 7.3
 
+    # One weight per distinct token id (same function, same arguments, same float).
+    _idf_memo = {}
+
+    def _idf_w(t):
+        v = _idf_memo.get(t)
+        if v is None:
+            v = _idf_memo[t] = _idf_weight(t, counts, total_tokens)
+        return v
+
     boost = [1.0] * S
     for seg in segments:
         if any(is_core[i] for i in seg):
             for i in seg:
-                b = max(boost_digits, tok_boost * (_idf_weight(tids[i], counts, total_tokens) / 2.0))
+                b = max(boost_digits, tok_boost * (_idf_w(tids[i]) / 2.0))
                 boost[i] = max(boost[i], b)
 
     # Owner capture (layer 1b)
@@ -236,8 +289,7 @@ def compute_boost_multipliers(tok_strs, tids, counts, total_tokens,
                 continue
             j, steps, run_end = seg[0] - 1, 0, -1
             while j >= 0 and steps < owner_dist:
-                sc = tok_strs[j].strip()
-                if sc and sc[0].isupper() and sc.lower() not in _OWNER_STOPWORDS:
+                if F[j][5]:                           # owner_ok
                     run_end = j
                     break
                 j -= 1
@@ -246,23 +298,20 @@ def compute_boost_multipliers(tok_strs, tids, counts, total_tokens,
                 continue
             k_hi = run_end
             while k_hi + 1 < S:
-                nxt = tok_strs[k_hi + 1]
-                if nxt and not nxt[0].isspace() and nxt.strip().isalpha():
+                if F[k_hi + 1][6]:                    # glue_alpha
                     k_hi += 1
                 else:
                     break
             k_lo = run_end
             while k_lo - 1 >= 0:
-                prv = tok_strs[k_lo - 1]
-                pc = prv.strip()
-                if prv[:1].isspace() and pc and pc[0].isupper() and pc.lower() not in _OWNER_STOPWORDS:
+                if F[k_lo - 1][7] and F[k_lo - 1][5]:  # lead_space and owner_ok
                     k_lo -= 1
                 else:
                     break
             for i in range(k_lo, k_hi + 1):
                 if boost[i] > 1.0:
                     continue
-                b = max(boost_owner, tok_boost * (_idf_weight(tids[i], counts, total_tokens) / 2.0))
+                b = max(boost_owner, tok_boost * (_idf_w(tids[i]) / 2.0))
                 boost[i] = max(boost[i], b)
 
     # ── QUERY-PROXIMITY CAPTURE (DKV_RESIDUAL_QUERY_CAPTURE) ─────────────────
@@ -327,7 +376,7 @@ def compute_boost_multipliers(tok_strs, tids, counts, total_tokens,
         marked = _detect_table_rows(tok_strs)
         for i, m in enumerate(marked):
             if m:
-                b = tok_boost * (_idf_weight(tids[i], counts, total_tokens) / 2.0) * priority * m
+                b = tok_boost * (_idf_w(tids[i]) / 2.0) * priority * m
                 boost[i] = max(boost[i], b)
 
     # ── Rarity pass — RARE PROSE WORDS (Content-Aware Selection) ─────────────
@@ -346,12 +395,11 @@ def compute_boost_multipliers(tok_strs, tids, counts, total_tokens,
 
 
     # Window pass (contiguous runs)
-    final = list(boost)
+    # final[j] = max(boost[j], every boost[i] > 1 within W of j). Every entry is
+    # >= 1, so admitting the 1.0 ones changes no maximum: it is the plain max of
+    # the window, the same float, without a max() call per (token, neighbour).
     W = 2
-    for i in range(S):
-        if boost[i] > 1.0:
-            for j in range(max(0, i - W), min(S, i + W + 1)):
-                final[j] = max(final[j], boost[i])
+    final = [max(boost[max(0, j - W):j + W + 1]) for j in range(S)]
     n_boosted = sum(1 for b in final if b > 1.0)
     return final, n_boosted
 
@@ -371,13 +419,16 @@ def _apply_rarity_capture(boost, tok_strs, tids, counts, total_tokens,
         return 0
     S = len(tok_strs)
     n_boosted = 0
+    _memo = {}
     for i in range(S):
         if boost[i] > 1.0:
             continue
-        sc = tok_strs[i].strip()
-        if not sc or not any(c.isalnum() for c in sc):
+        f = _feat(tok_strs[i])
+        if not f[0] or not f[4]:
             continue  # Exclusion guard
-        idf = _compute_idf(tids[i], counts, total_tokens)
+        idf = _memo.get(tids[i])
+        if idf is None:
+            idf = _memo[tids[i]] = _compute_idf(tids[i], counts, total_tokens)
         if idf >= min_idf:
             score_mult = 1.0 + rarity_weight * idf
             boost[i] = max(boost[i], max(score_mult, target_mult))
@@ -434,20 +485,9 @@ def atomic_runs(tok_strs, max_len=None):
     if S == 0:
         return []
 
-    is_core, is_prose = [], []
-    for s in tok_strs:
-        sc = s.strip()
-        has_digit = any(c.isdigit() for c in sc)
-        is_upper = sc.isupper() and sc.isalpha() and len(sc) >= 2
-        is_core.append(has_digit or is_upper or sc == '-' or sc == '_')
-        if not sc:
-            is_prose.append(True)
-        elif sc in _PROSE_PUNCT:
-            is_prose.append(True)
-        elif sc.isalpha() and (sc.islower() or (sc.istitle() and len(sc) > 1)):
-            is_prose.append(True)
-        else:
-            is_prose.append(False)
+    F = [_feat(t) for t in tok_strs]
+    is_core = [f[2] for f in F]
+    is_prose = [f[3] for f in F]
 
     # Maximal non-prose segments, keeping only those that carry a core token.
     segs, in_seg = [], False
@@ -474,11 +514,11 @@ def atomic_runs(tok_strs, max_len=None):
     for seg in segs:
         j, steps = seg[0] - 1, 0
         while j >= 0 and steps < owner_dist:
-            sc = tok_strs[j].strip()
-            if sc and sc[0].isupper() and sc.lower() not in _OWNER_STOPWORDS:
+            f = F[j]
+            if f[5]:                                  # owner_ok
                 seg[0] = j
                 break
-            if not sc or sc in _PROSE_PUNCT:
+            if not f[0] or f[11]:                     # empty or prose punctuation
                 break            # a sentence break is not an owner
             j -= 1
             steps += 1
@@ -502,8 +542,7 @@ def atomic_runs(tok_strs, max_len=None):
     # 40 slots to protect 11 tokens of answer. The gap this rule is FOR is a
     # spacing artefact ('Falcon - 9427'), never a period.
     def _breaks(i):
-        s = tok_strs[i]
-        return ('\n' in s) or (s.strip() in ('.', '!', '?', ';', ':'))
+        return F[i][12]                               # sent_break
 
     merged = [segs[0]]
     for lo, hi in segs[1:]:
@@ -628,9 +667,7 @@ def rank_runs_by_query(tok_strs, tids, query_ids, runs, window=None):
     q = {int(t) for t in query_ids}
     S = min(len(tok_strs), len(tids))
     hits = [i for i in range(S)
-            if int(tids[i]) in q
-            and len(tok_strs[i].strip()) > 2
-            and tok_strs[i].strip().lower() not in _OWNER_STOPWORDS]
+            if int(tids[i]) in q and not _feat(tok_strs[i])[13]]
     # No query term in THIS block is a real answer -- "the query does not point
     # here" -- so annotate with all-zero priority rather than returning bare
     # spans. The bare form means "no usable query was consulted at all", which
