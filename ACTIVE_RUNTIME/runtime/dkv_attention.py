@@ -28,6 +28,7 @@ from native_core.sparse_decode.triton_fused_decode import (
     _exact_residual_semantics,
 )
 from native_core.compression.lowrank import reconstruct_batch_U
+from native_core.graph_runtime import lean_decode as _lean_decode
 
 
 def _ingest_k(rot_k, unrot_k):
@@ -495,6 +496,60 @@ _MUTATION_OUT_ACTIVE = _MUTATION_OUT
 #
 # DKV_GRAPH_SAFE_ROUTING=0 restores the compaction.
 _GRAPH_SAFE_ROUTING = os.environ.get("DKV_GRAPH_SAFE_ROUTING", "1") == "1"
+# Between interval routes, also route the current token and add its new blocks to
+# the held set (see the FRESH UNION comment in the decode path). Read once.
+_ROUTE_FRESH = os.environ.get("DKV_ROUTE_FRESH", "1").strip().lower() not in ("0", "false", "off", "")
+# Fresh-route every N decode steps between interval routes (1 = every token).
+try:
+    _ROUTE_FRESH_EVERY = max(1, int(os.environ.get("DKV_ROUTE_FRESH_EVERY", "1")))
+except ValueError:
+    _ROUTE_FRESH_EVERY = 1
+# Lag-1 fresh routing with no host sync (opt-in while measured): the fresh route is
+# launched with the held set excluded, its count copied to pinned host memory without
+# waiting, and its new blocks are appended at the NEXT token, when the copy is done.
+_ROUTE_FRESH_LAG = os.environ.get("DKV_ROUTE_FRESH_LAG", "0").strip().lower() not in ("0", "false", "off", "")
+# Batched lag-1 fresh routing (default, a fresh route every token): every layer
+# queues its query and candidates, and ONE route_fused_batched pass routes them all after
+# the step's last layer; each layer appends its new blocks at the next token. ~10 launches
+# per token in place of ~8 per layer, and no host sync (the counts come back through
+# pinned memory). Dec 9, Llama-3.2-3B 32k, profiler over 64 decode tokens against the
+# held route: +0.06 ms router kernels, +36 of 510 launches, +0.5 syncs per token (~1%);
+# per-layer sync every 4 (DKV_ROUTE_FRESH_BATCH=0) 15 syncs per token, per-layer lag every token
+# 2 ms router + 29 syncs. Accuracy (RULER 32k, 4 multi-needle tasks x 10): held 67.9,
+# fresh-every-4 70.9-74.0, every block read 70.9.
+_ROUTE_FRESH_BATCH = os.environ.get("DKV_ROUTE_FRESH_BATCH", "1").strip().lower() not in ("0", "false", "off", "")
+
+
+def _launch_fresh_batch(fb) -> None:
+    """Route every queued layer in one pass; results apply at the next token."""
+    rq = fb.pop("_fresh_batch_req", None)
+    fb.pop("_fresh_batch_step", None)
+    if not rq:
+        return
+    fb["_fresh_last_layer"] = max(r[0] for r in rq)
+    r0 = rq[0]
+    # One pool and one residual width per pass. The RoPE tables are the session's, rebuilt
+    # as the sequence grows, so layers can hold different objects with the same rows: use
+    # the longest (position-indexed, the same formula, so it covers every layer's anchors).
+    rq = [r for r in rq if r[9] is r0[9] and r[6]["R"] == r0[6]["R"]]
+    r0 = max(rq, key=lambda r: r[7].shape[-2])
+    from native_core.srl.route_fused import route_fused_batched
+    L = len(rq)
+    out, anc, cnt, offs = route_fused_batched(
+        torch.stack([r[1] for r in rq]), [r[2] for r in rq], [r[3] for r in rq], r0[9], r0[7], r0[8],
+        r0[10], [r[6]["k_eff"] for r in rq], r0[6]["kbt"], [r[6]["beta"] for r in rq], r0[6]["P"],
+        [r[6]["kmax"] for r in rq], r0[6]["R"], exclude_slots=torch.cat([r[5] for r in rq]))
+    host = fb.get("_fresh_batch_host")
+    if host is None or host.numel() < L:
+        host = fb["_fresh_batch_host"] = torch.zeros(max(L, 64), dtype=torch.int32, pin_memory=True)
+    host[:L].copy_(cnt, non_blocking=True)
+    ev = torch.cuda.Event()
+    ev.record()
+    fb["_fresh_batch_res"] = {"idx": {r[0]: i for i, r in enumerate(rq)},
+                              "held": [r[4] for r in rq], "union": [r[5] for r in rq],
+                              "out": out, "anc": anc, "offs": offs, "host": host, "n": L,
+                              "ev": ev, "cnt": None}
+_router_mode_hold = os.environ.get("DKV_ROUTER", "residual").strip().lower()
 # Reuse the per-layer anchor -> block remap while its inputs are unchanged
 # (see the decode reroute). DKV_REROUTE_CACHE=0 recomputes it every token.
 _REROUTE_CACHE = os.environ.get("DKV_REROUTE_CACHE", "1") == "1"
@@ -2442,6 +2497,10 @@ def _get_prefill_chunk_size(kv_manager, session_id: str, device) -> int:
             # Chunking must never make attention fail; the configured value is
             # still a valid fallback if the session is not initialized yet.
             pass
+    # DKV_PREFILL_FORWARD_CHUNKS=k (set on the manager by hf_dkv_wrapper, with
+    # the per-chunk query sample that keeps the store the same): the outer
+    # forward spans k chunks, and this loop must too, or it splits it back.
+    base *= max(1, int(getattr(kv_manager, "_prefill_fwd_k", 1) or 1))
     return base
 
 
@@ -2482,6 +2541,18 @@ def _qres_sample(mgr, model, session_ids, layer, q, position_ids, scale,
     """
     if keep is None:
         keep = int(os.environ.get("DKV_RESID_ATTN_QUERIES", "256"))
+    # A forward spanning several prefill chunks (DKV_PREFILL_FORWARD_CHUNKS):
+    # sample per chunk, as a chunk-at-a-time prefill does, so the sample (and
+    # the residual rows it weights) is the same.
+    _piece = getattr(mgr, "_prefill_piece", None)
+    if _piece and q.shape[2] > _piece:
+        for _s in range(0, q.shape[2], _piece):
+            _pid = position_ids[..., _s:_s + _piece] if position_ids is not None else None
+            if _pid is None:
+                _pid = torch.arange(_s, min(_s + _piece, q.shape[2]), device=q.device).unsqueeze(0)
+            _qres_sample(mgr, model, session_ids, layer, q[:, :, _s:_s + _piece], _pid, scale,
+                         keep=keep, per_chunk=per_chunk)
+        return
     store = getattr(mgr, "_qres", None)
     if store is None:
         store = mgr._qres = {}
@@ -2564,6 +2635,72 @@ def resid_attn_weight(manager, block, k_active):
     return torch.where(cnt > 0, w, torch.ones_like(w))
 
 
+def _resid_attn_weights_vec(manager, k_active_all, toks_all, ok, Q, P, scale, rotary, lay):
+    """resid_attn_weights with every block in the same kernels (Dec 2026).
+
+    The loop form ran ~15 kernels and a Python iteration per block (a quarter
+    of the prefill boundary's compression time at 32k on Qwen2.5-3B: py-spy,
+    lowrank.py's call site). Here all blocks rotate in one rotary call, one
+    einsum gives [blocks, heads, queries, rows] logits (chunked over blocks to
+    bound memory), and the masked softmax, head mean, query sum and the
+    per-block normalisation run batched. Same arithmetic; sums run in a
+    different order, so weights match the loop form to float rounding, not bit
+    for bit (tests/test_resid_attn_batched.py). One host sync (which blocks any
+    sampled query sees). Opt-in (DKV_RESID_ATTN_BATCHED=vec): slower than the
+    loop at the boundary's batch sizes, see the call site.
+    """
+    n = len(ok)
+    dev = k_active_all.device
+    T = k_active_all.shape[1]
+    Hq, D = Q.shape[1], Q.shape[2]
+    Hkv = k_active_all.shape[2] // D
+    pos = torch.as_tensor(toks_all, dtype=torch.long)
+    pos = pos.pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else pos.to(dev)
+    Pd = P.to(dev)
+    okd = torch.as_tensor(ok, dtype=torch.bool).to(dev, non_blocking=True)
+    vis = (pos.unsqueeze(1) <= Pd.view(1, -1, 1)) & okd.view(-1, 1, 1)     # [N,M,T]
+    seen = vis.any(2).any(1)                                                  # [N]
+    seen_cpu = seen.cpu().tolist()                                            # the one host sync
+    out = [None] * n
+    if not any(seen_cpu):
+        return out
+    nope = lay in (getattr(manager, "_nope_layers", None) or ())
+    Qf = Q.to(dev).float()
+    M = Qf.shape[0]
+    W = torch.empty(n, T, device=dev, dtype=torch.float32)
+    CNT = torch.empty(n, T, device=dev, dtype=torch.float32)
+    step = max(1, (32 << 20) // max(1, Hq * M * T))          # <= 128 MB of logits per chunk
+    for c0 in range(0, n, step):
+        c1 = min(n, c0 + step)
+        cos, sin = rotary(k_active_all[:1, :1].float(), pos[c0:c1])
+        if nope:
+            cos, sin = _nope_tables(cos, sin)
+        k = k_active_all[c0:c1, :T].reshape(c1 - c0, T, Hkv, D).transpose(1, 2).float()
+        _, kr = apply_rotary_pos_emb(k, k, cos.float(), sin.float())          # [n,Hkv,T,D]
+        del k, cos, sin
+        kr = kr.repeat_interleave(Hq // Hkv, 1)                               # [n,Hq,T,D]
+        lg = torch.einsum("mhd,nhtd->nhmt", Qf, kr).mul_(scale)
+        del kr
+        v = vis[c0:c1]
+        lg.masked_fill_(~v.unsqueeze(1), float("-inf"))
+        p = torch.softmax(lg, dim=-1)
+        del lg
+        p = p.mean(1)                                                         # [n,M,T]
+        p = torch.where(v.any(2, keepdim=True), p, torch.zeros((), device=dev))
+        cnt = v.float().sum(1)                                                # [n,T]
+        W[c0:c1] = p.sum(1) / cnt.clamp(min=1)
+        CNT[c0:c1] = cnt
+        del p
+    live = CNT > 0
+    mean = (W * live).sum(1) / live.sum(1).clamp(min=1)
+    W = W / mean.clamp(min=1e-12).unsqueeze(1)
+    W = torch.where(live, W, torch.ones_like(W))
+    for i in range(n):
+        if seen_cpu[i]:
+            out[i] = W[i]
+    return out
+
+
 def resid_attn_weights(manager, blocks, k_active_all):
     """resid_attn_weight for every block of one compress call, same results.
 
@@ -2608,6 +2745,12 @@ def resid_attn_weights(manager, blocks, k_active_all):
     out = [None] * n
     if not any(ok):
         return out
+    # DKV_RESID_ATTN_BATCHED=vec: every block in the same kernels. Measured slower
+    # (1.39 vs 1.08 s per 32k boundary, Qwen2.5-3B): it scores every sampled query
+    # against every block, where the loop below scores only the queries that see it.
+    if os.environ.get("DKV_RESID_ATTN_BATCHED", "1") == "vec":
+        return _resid_attn_weights_vec(manager, k_active_all, toks_all, ok, Q, P, scale,
+                                       rotary, lay)
     dev = k_active_all.device
     pos = torch.as_tensor(toks_all, dtype=torch.long)                        # [N,T]
     pos = pos.pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else pos.to(dev)
@@ -3664,6 +3807,14 @@ def apply_dkv_attention_patch(model, kv_manager):
                     use_cache = True
 
                 bsz, q_len, _ = hidden_states.size()
+                # The lean CUDA-graph decode (native_core/graph_runtime/lean_decode.py)
+                # serves this call while it warms up and captures; its replays run
+                # no Python at all.
+                _lean = _lean_decode.ACTIVE
+                if _lean is not None and q_len == 1 and captured_layer_idx in _lean.layers:
+                    return _lean.attend(self, captured_layer_idx, hidden_states,
+                                        position_embeddings, _new_cache_convention,
+                                        past_key_value)
                 # NoPE layer (use_rope=False): every rotary table this forward
                 # builds is swapped for the identity (_nope_tables), so no site
                 # rotates. Registered on the manager for the code outside this
@@ -4932,6 +5083,136 @@ def apply_dkv_attention_patch(model, kv_manager):
                                         # layer routed most recently.
                                         selected_slots = _rt_ent[2]
                                         selected_anchors = _rt_ent[3]
+                                        # FRESH UNION (DKV_ROUTE_FRESH, default on): the held set
+                                        # alone misses what the answer needs NEXT. On a multi-needle
+                                        # answer the interval's query points at the first needle, and
+                                        # the others' blocks stay unread for up to 15 tokens: Llama-
+                                        # 3.2-3B RULER 32k (multiquery/multivalue/multikey_3/vt, 40
+                                        # items) 67.9 held, 71.4 re-routed every token, 70.9 every
+                                        # block read; the misses are repeated or truncated values
+                                        # ('8411939 (again)' x4, '883537'). Re-routing alone is not
+                                        # the fix either: the hold exists because a content-free
+                                        # query ('<think>', '\n\n') cannot rank a buried needle and
+                                        # throws the interval's good set away (comment above). So
+                                        # route this token too and ADD its new blocks to the held
+                                        # set; the held set is replaced only when the interval ends.
+                                        # DKV_ROUTE_FRESH=0 restores the pure hold. The union is kept
+                                        # per layer until the interval ends (same tensors, so the
+                                        # remap cache below still hits between fresh routes).
+                                        _fc = srl_state.__dict__.setdefault("_route_fresh_cache", {})
+                                        _fe = _fc.get(captured_layer_idx)
+                                        if _ROUTE_FRESH and _fe is not None and _fe[0] is _rt_ent[2]:
+                                            selected_slots, selected_anchors = _fe[1], _fe[2]
+                                        # Lagged fresh results (batched or per layer) apply at the very next token.
+                                        if _ROUTE_FRESH and _ROUTE_FRESH_BATCH:
+                                            _fb = srl_state.__dict__
+                                            _bp = _fb.get("_fresh_batch_res")
+                                            _li = _bp["idx"].get(captured_layer_idx) if _bp else None
+                                            if (_li is not None and _bp["held"][_li] is _rt_ent[2]
+                                                    and _bp["union"][_li] is selected_slots):
+                                                if _bp["cnt"] is None:
+                                                    _bp["ev"].synchronize()    # done a token ago
+                                                    _bp["cnt"] = _bp["host"][:_bp["n"]].tolist()
+                                                _k = _bp["cnt"][_li]
+                                                if _k > 0:
+                                                    _o = _bp["offs"][_li]
+                                                    selected_slots = torch.cat(
+                                                        [selected_slots, _bp["out"][_o:_o + _k]])
+                                                    selected_anchors = torch.cat(
+                                                        [selected_anchors, _bp["anc"][_o:_o + _k]])
+                                                    _fc[captured_layer_idx] = (
+                                                        _rt_ent[2], selected_slots, selected_anchors)
+                                        elif _ROUTE_FRESH and _ROUTE_FRESH_LAG:
+                                            _pend = srl_state.__dict__.setdefault("_route_fresh_pending", {})
+                                            _pe = _pend.pop(captured_layer_idx, None)
+                                            if (_pe is not None and _pe[0] is _rt_ent[2]
+                                                    and _pe[1] is selected_slots):
+                                                _pe[5].synchronize()        # recorded a token ago: done
+                                                _k = int(_pe[4][0])
+                                                if _k > 0:
+                                                    selected_slots = torch.cat([selected_slots, _pe[2][:_k]])
+                                                    selected_anchors = torch.cat([selected_anchors, _pe[3][:_k]])
+                                                    _fc[captured_layer_idx] = (
+                                                        _rt_ent[2], selected_slots, selected_anchors)
+                                        if (_ROUTE_FRESH and _router_mode_hold != "srl"
+                                                and (_step_ctr - _rt_ent[0]) % _ROUTE_FRESH_EVERY == 0
+                                                and selected_slots is not None and selected_slots.numel() > 0):
+                                            _sd_h = kv_manager.decode_workspace.get(sid, {})
+                                            _cos_h, _sin_h = _sd_h.get("rope_cos"), _sd_h.get("rope_sin")
+                                            if _cos_h is not None and _sin_h is not None:
+                                                from native_core.srl.query_router import route_blocks_relevance
+                                                if _nope:
+                                                    _cos_h, _sin_h = _nope_tables(_cos_h, _sin_h)
+                                                _lag_done = False
+                                                if _ROUTE_FRESH_BATCH:
+                                                    _plan = route_blocks_relevance(
+                                                        Q=query_states[b_idx, :, 0, :], pool=pool,
+                                                        block_indices=block_indices, anchor_indices=anchor_indices,
+                                                        scale=attn_scale, cos=_cos_h, sin=_sin_h,
+                                                        srl_state=srl_state, layer_idx=captured_layer_idx,
+                                                        plan_only=True)
+                                                    if isinstance(_plan, dict):
+                                                        if (_fb.get("_fresh_batch_req")
+                                                                and _fb.get("_fresh_batch_step") != _step_ctr):
+                                                            _launch_fresh_batch(_fb)   # first step: last layer unknown
+                                                        _fb.setdefault("_fresh_batch_req", []).append((
+                                                            captured_layer_idx, query_states[b_idx, :, 0, :].clone(),
+                                                            block_indices, anchor_indices, _rt_ent[2], selected_slots,
+                                                            _plan, _cos_h, _sin_h, pool, attn_scale))
+                                                        _fb["_fresh_batch_step"] = _step_ctr
+                                                        if captured_layer_idx == _fb.get("_fresh_last_layer"):
+                                                            _launch_fresh_batch(_fb)
+                                                        _lag_done = True
+                                                    elif isinstance(_plan, str):
+                                                        _lag_done = True    # every candidate already routed
+                                                if _ROUTE_FRESH_LAG and not _lag_done:
+                                                    _pend = srl_state.__dict__.setdefault("_route_fresh_pending", {})
+                                                    _excl = (block_indices.unsqueeze(1)
+                                                             == selected_slots.unsqueeze(0)).any(dim=1)
+                                                    _ra = route_blocks_relevance(
+                                                        Q=query_states[b_idx, :, 0, :], pool=pool,
+                                                        block_indices=block_indices, anchor_indices=anchor_indices,
+                                                        scale=attn_scale, cos=_cos_h, sin=_sin_h,
+                                                        srl_state=srl_state, layer_idx=captured_layer_idx,
+                                                        exclude=_excl, async_out=True)
+                                                    if isinstance(_ra, tuple):
+                                                        _bufs = srl_state.__dict__.setdefault("_route_fresh_host", {})
+                                                        _hb = _bufs.get(captured_layer_idx)
+                                                        if _hb is None:
+                                                            _hb = _bufs[captured_layer_idx] = (
+                                                                torch.zeros(1, dtype=torch.int32, pin_memory=True),
+                                                                torch.cuda.Event())
+                                                        _hb[0].copy_(_ra[2], non_blocking=True)
+                                                        _hb[1].record()
+                                                        _pend[captured_layer_idx] = (
+                                                            _rt_ent[2], selected_slots, _ra[0],
+                                                            anchor_indices[_ra[1]], _hb[0], _hb[1])
+                                                        _lag_done = True
+                                                    elif _ra is not None:
+                                                        _lag_done = True    # every candidate already routed
+                                                if not _lag_done:
+                                                    _fs = route_blocks_relevance(
+                                                        Q              = query_states[b_idx, :, 0, :],
+                                                        pool           = pool,
+                                                        block_indices  = block_indices,
+                                                        anchor_indices = anchor_indices,
+                                                        scale          = attn_scale,
+                                                        cos            = _cos_h,
+                                                        sin            = _sin_h,
+                                                        srl_state      = srl_state,
+                                                        layer_idx      = captured_layer_idx,
+                                                    )
+                                                    _fm = (_fs.unsqueeze(1) == block_indices.unsqueeze(0))
+                                                    _fnew = _fm.any(dim=1) & ~(
+                                                        _fs.unsqueeze(1) == selected_slots.unsqueeze(0)).any(dim=1)
+                                                    _fi = torch.nonzero(_fnew, as_tuple=True)[0]
+                                                    if _fi.numel() > 0:
+                                                        selected_slots = torch.cat([selected_slots, _fs[_fi]])
+                                                        selected_anchors = torch.cat([
+                                                            selected_anchors,
+                                                            anchor_indices[_fm.to(torch.uint8).argmax(dim=1)[_fi]]])
+                                                        _fc[captured_layer_idx] = (
+                                                            _rt_ent[2], selected_slots, selected_anchors)
 
                                 else:
                                     # Other layers: reuse the layer-0 slot selection (default;

@@ -1117,7 +1117,8 @@ _FUSED_WARNED = False
 
 
 def _try_route_fused(Q, pool, block_indices, anchor_indices, scale, cos, sin,
-                     k_eff, N, topk_env, route_rope, layer_idx):
+                     k_eff, N, topk_env, route_rope, layer_idx, exclude=None, async_out=False,
+                     plan_only=False):
     """route_blocks_relevance's default decode path in route_fused's kernels, or
     None when a setting it does not cover is on (then the PyTorch path runs)."""
     global _FUSED_WARNED
@@ -1164,6 +1165,13 @@ def _try_route_fused(Q, pool, block_indices, anchor_indices, scale, cos, sin,
                 beta = _b
         P = _env_float("DKV_ROUTE_ADAPTIVE_P", 0.80)
         kmax = max(k_eff, _env_int("DKV_ROUTE_ADAPTIVE_KMAX", 64))
+        if plan_only:           # route_fused_batched's per-layer arguments, nothing launched
+            return {"k_eff": int(k_eff), "kbt": kbt, "beta": float(beta), "P": float(P),
+                    "kmax": int(kmax), "R": int(R)}
+        if async_out:
+            return _rf.route_fused(Q, pool, block_indices, anchor_indices, cos, sin,
+                                   scale, k_eff, kbt, beta, P, kmax, R,
+                                   exclude=exclude, async_out=True)
         slots, pos, relevance = _rf.route_fused(Q, pool, block_indices, anchor_indices, cos, sin,
                                                 scale, k_eff, kbt, beta, P, kmax, R)
     except Exception as ex:                                      # noqa: BLE001
@@ -1193,6 +1201,9 @@ def route_blocks_relevance(
     sin:            Optional[torch.Tensor] = None,
     srl_state:      Optional[Any] = None,
     layer_idx:      Optional[int] = None,   # trace only: which layer asked
+    exclude:        Optional[torch.Tensor] = None,  # async_out only: [N] blocks to leave out
+    async_out:      bool = False,   # fused path only: no host sync, see route_fused
+    plan_only:      bool = False,   # fused path only: return its arguments ("all" / None)
 ) -> torch.Tensor:                  # [K<=N] selected slot IDs, best-first, distinct
     """MLX-parity block router: rank blocks by exact q·k relevance, take top-K.
 
@@ -1285,7 +1296,7 @@ def route_blocks_relevance(
         # This is CUDA's attend-all / ground-truth comparison mode (MLX's
         # equivalent is its own, differently-named DKV_HIGH_QUALITY_ROUTING —
         # see the name-collision warning near this file's top).
-        return block_indices  # routing disabled — attend every block
+        return "all" if plan_only else block_indices  # routing disabled — attend every block
     
     # CONTEXT-ADAPTIVE K: grow K with the block count so routed coverage does not
     # thin out as context grows. CEIL, not floor -- with frac=0.3 and N=13, floor
@@ -1294,7 +1305,7 @@ def route_blocks_relevance(
     # two runtimes route different block counts from the same DKV_TOPK_FRAC.
     k_eff = max(topk, math.ceil(topk_frac * N))
     if N <= k_eff:
-        return block_indices
+        return "all" if plan_only else block_indices
 
     # DKV_ROUTER_ROPE (default 1 = original behaviour). NOTE: MLX is NOT a
     # raw-key router — MLX captures keys POST-RoPE (mlx_dkv_wrapper.py:4448
@@ -1335,9 +1346,12 @@ def route_blocks_relevance(
     # Returns None for anything it does not cover. native_core/srl/route_fused.py.
     if not is_3d:
         _fz = _try_route_fused(Q.squeeze(1), pool, block_indices, anchor_indices, scale,
-                               cos, sin, k_eff, N, _topk_env, _route_rope, layer_idx)
+                               cos, sin, k_eff, N, _topk_env, _route_rope, layer_idx,
+                               exclude=exclude, async_out=async_out, plan_only=plan_only)
         if _fz is not None:
             return _fz
+    if async_out or plan_only:
+        return None             # the fused router does not cover this call
 
     slots_long = block_indices.long()
 

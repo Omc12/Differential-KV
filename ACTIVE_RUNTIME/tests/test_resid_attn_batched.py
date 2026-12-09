@@ -1,5 +1,6 @@
 """resid_attn_weights (one call per compress batch) gives resid_attn_weight's
-per-block weights, bit for bit."""
+per-block weights: bit for bit in its default loop form, to float rounding in
+the opt-in vectorised form (DKV_RESID_ATTN_BATCHED=vec; sums in another order)."""
 import os
 import sys
 from types import SimpleNamespace
@@ -32,9 +33,11 @@ def _setup(N=9, T=255, Hq=12, Hkv=2, D=128, M=96, seed=0):
     return mgr, blocks, k
 
 
+@pytest.mark.parametrize("mode", ["loop", "vec"])
 @pytest.mark.parametrize("seed", [0, 1])
-def test_batched_weights_match_per_block(seed):
+def test_batched_weights_match_per_block(seed, mode, monkeypatch):
     from runtime.dkv_attention import resid_attn_weight, resid_attn_weights
+    monkeypatch.setenv("DKV_RESID_ATTN_BATCHED", "1" if mode == "loop" else "vec")
     mgr, blocks, k = _setup(seed=seed)
     T = 255
     got = resid_attn_weights(mgr, blocks, k[:, :T])
@@ -46,7 +49,10 @@ def test_batched_weights_match_per_block(seed):
         assert (a is None) == (b is None)
         if a is not None:
             n_live += 1
-            assert torch.equal(a, b)
+            if mode == "loop":
+                assert torch.equal(a, b)
+            else:
+                assert torch.allclose(a, b, rtol=1e-4, atol=1e-6), (a - b).abs().max()
     assert n_live >= 3                       # late blocks are seen by no sampled query
     assert getattr(mgr, "_qres_used", 0) == n_live      # only the per-block calls counted
 

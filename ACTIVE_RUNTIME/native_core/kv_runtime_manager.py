@@ -1733,6 +1733,20 @@ class KVRuntimeManager:
         associated D2H traffic.  This matches the MLX wrapper's gating and the
         documented default behaviour.
         """
+        # A forward spanning several prefill chunks (DKV_PREFILL_FORWARD_CHUNKS)
+        # is ingested whole: the store comes out the same as chunk by chunk
+        # (Qwen2.5-3B 32k: the same residual rows either way, 359 of 152k moved
+        # against a chunk-at-a-time prefill in both cases, all from the forward's
+        # numerics), and one ingest of the whole forward is where the larger
+        # chunk's time saving comes from. DKV_PREFILL_PIECE_INGEST=1 ingests
+        # chunk by chunk.
+        _piece = getattr(self, "_prefill_piece", None)
+        if (_piece and K.shape[2] > _piece
+                and os.environ.get("DKV_PREFILL_PIECE_INGEST", "0") == "1"):
+            for _s in range(0, K.shape[2], _piece):
+                self.capture_prefill_kv(session_id, layer_idx, K[:, :, _s:_s + _piece],
+                                        V[:, :, _s:_s + _piece])
+            return
         _factual_enabled = os.environ.get("DKV_FACTUAL_STORE", "0") == "1"
 
         # Only accumulate CPU KV copies when the factual store is enabled.

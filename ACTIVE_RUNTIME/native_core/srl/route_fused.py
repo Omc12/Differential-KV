@@ -89,9 +89,12 @@ if _HAVE_TRITON:
             s_q, s_an_s, s_an_h, s_rp_s,
             s_kq_s, s_kq_t, s_kq_h, s_ks_s, s_ks_g, s_ks_h, s_cos,
             s_bx_s, s_bx_h, s_var_s, s_var_h,
+            QIDX, s_ql,
             D: tl.constexpr, HALF: tl.constexpr, RB: tl.constexpr,
-            BITS: tl.constexpr, GROUP: tl.constexpr):
+            BITS: tl.constexpr, GROUP: tl.constexpr, BATCHED: tl.constexpr):
         n = tl.program_id(0)
+        if BATCHED:                       # one query row per layer; QIDX names this block's
+            Q = Q + tl.load(QIDX + n).to(tl.int64) * s_ql
         KT = ANCH.dtype.element_ty
         slot = tl.load(SLOTS + n).to(tl.int64)
         apos = tl.load(APOS + n).to(tl.int64)
@@ -185,8 +188,14 @@ if _HAVE_TRITON:
         tl.store(OK + n, ok.to(tl.int8))
 
     @triton.jit
-    def _route_edge_kernel(AROT, REL, OUT, N, F, beta, BJ: tl.constexpr, BF: tl.constexpr):
+    def _route_edge_kernel(AROT, REL, OUT, N, F, beta, SEGS, SEGN, SEGB,
+                           BJ: tl.constexpr, BF: tl.constexpr, BATCHED: tl.constexpr):
         i = tl.program_id(0)
+        st = 0
+        if BATCHED:                       # this block's layer: [st, st + N), its own beta
+            st = tl.load(SEGS + i)
+            N = tl.load(SEGN + i)
+            beta = tl.load(SEGB + i)
         f = tl.arange(0, BF)
         ni2 = 0.0
         for f0 in range(0, F, BF):
@@ -196,8 +205,9 @@ if _HAVE_TRITON:
         rs = 0.0
         pr = 0.0
         for j0 in range(0, N, BJ):
-            j = j0 + tl.arange(0, BJ)
-            jm = j < N
+            jl = j0 + tl.arange(0, BJ)
+            jm = jl < N
+            j = st + jl
             dot = tl.zeros([BJ], dtype=tl.float32)
             nj2 = tl.zeros([BJ], dtype=tl.float32)
             for f0 in range(0, F, BF):
@@ -213,18 +223,42 @@ if _HAVE_TRITON:
             rj = tl.load(REL + j, mask=jm, other=0.0)
             rs += tl.sum(c, 0)
             pr += tl.sum(c * rj, 0)
-        tl.store(OUT + i, tl.load(REL + i) + beta * (pr / (rs + 1e-6)))
+        if BATCHED:
+            out = tl.where(beta > 0.0, tl.load(REL + i) + beta * (pr / (rs + 1e-6)), tl.load(REL + i))
+            tl.store(OUT + i, out)
+        else:
+            tl.store(OUT + i, tl.load(REL + i) + beta * (pr / (rs + 1e-6)))
 
     @triton.jit
-    def _route_select_kernel(EST, OK, REL, SLOTS, SCR, OUT, OUTPOS, NSEL,
-                             N, RQ, k_floor, kmax, P, BN: tl.constexpr, BJ: tl.constexpr):
+    def _route_select_kernel(EST, OK, REL, SLOTS, SCR, OUT, OUTPOS, NSEL, EXCL,
+                             N, RQ, k_floor, kmax, P, BN: tl.constexpr, BJ: tl.constexpr,
+                             HAS_EXCL: tl.constexpr,
+                             OFFS, NS, KFS, KMS, ESTRIDE, BATCHED: tl.constexpr):
+        off = 0
+        if BATCHED:                       # program = one layer's segment [off, off + N)
+            pid = tl.program_id(0)
+            off = tl.load(OFFS + pid)
+            N = tl.load(NS + pid)
+            k_floor = tl.load(KFS + pid)
+            kmax = tl.load(KMS + pid)
+            EST = EST + off
+            OK = OK + off
+            REL = REL + off
+            SLOTS = SLOTS + off
+            EXCL = EXCL + off
+            OUT = OUT + off
+            OUTPOS = OUTPOS + off
+            NSEL = NSEL + pid
+            SCR = SCR + pid * 3 * BN
+        else:
+            ESTRIDE = N
         n = tl.arange(0, BN)
         nm = n < N
         ok = (tl.load(OK + n, mask=nm, other=0) != 0) & nm
         # share = softmax over blocks per query row (moments-less blocks -inf), mean over rows
         share = tl.zeros([BN], dtype=tl.float32)
         for r in range(RQ):
-            e = tl.load(EST + r * N + n, mask=nm, other=-float("inf"))
+            e = tl.load(EST + r * ESTRIDE + n, mask=nm, other=-float("inf"))
             e = tl.where(ok, e, -float("inf"))
             m = tl.max(e, 0)
             ex = tl.where(ok, tl.exp(e - m), 0.0)
@@ -276,6 +310,10 @@ if _HAVE_TRITON:
         # best first: forced, then the floor by box rank, then additions by share
         box_rank = (N - rank_bv).to(tl.float32) / N
         score = tl.where(forced, 4.0, tl.where(floor, 2.0 + box_rank, share))
+        if HAS_EXCL:
+            # the same selection, minus blocks the caller already reads (its held set):
+            # only the NEW blocks are written, so the caller can append them as they are
+            keep = keep & (tl.load(EXCL + n, mask=nm, other=0) == 0)
         score = tl.where(keep, score, -1.0)
         tl.store(SCR + 2 * BN + n, score, mask=nm)
         tl.debug_barrier()
@@ -289,7 +327,7 @@ if _HAVE_TRITON:
             pos += tl.sum(before.to(tl.int32), 1)
         slot = tl.load(SLOTS + n, mask=nm, other=0).to(tl.int32)
         tl.store(OUT + pos, slot, mask=keep)
-        tl.store(OUTPOS + pos, n.to(tl.int64), mask=keep)
+        tl.store(OUTPOS + pos, (off + n).to(tl.int64), mask=keep)
         tl.store(NSEL, tl.sum(keep.to(tl.int32), 0))
 
 
@@ -317,8 +355,13 @@ def eligible(Q, pool, anchor_indices, cos, sin, kbt, N: int) -> Optional[str]:
 
 
 def route_fused(Q, pool, block_indices, anchor_indices, cos, sin, scale: float, k_eff: int,
-                kbt, edge_beta: float, P: float, kmax: int, R: int):
-    """-> (slots int32 [n_sel] best first, positions into the candidates [n_sel], relevance [N])."""
+                kbt, edge_beta: float, P: float, kmax: int, R: int, exclude=None, async_out: bool = False):
+    """-> (slots int32 [n_sel] best first, positions into the candidates [n_sel], relevance [N]).
+
+    exclude: optional [N] bool/uint8 over the candidates; those blocks are left out of the
+    output (the selection itself is unchanged). async_out: skip the host read of the count
+    and return (slots [N], positions [N], count [1] on device, relevance); only the first
+    count entries are valid."""
     dev = Q.device
     N = block_indices.numel()
     H, D = Q.shape
@@ -348,22 +391,117 @@ def route_fused(Q, pool, block_indices, anchor_indices, cos, sin, scale: float, 
         Qc.stride(0), anch.stride(0), anch.stride(1), rpos.stride(0),
         kq.stride(0), kq.stride(1), kq.stride(2), ks.stride(0), ks.stride(1), ks.stride(2),
         cos_f.stride(0), kbt.mn.stride(0), kbt.mn.stride(1), kbt.var.stride(0), kbt.var.stride(1),
+        rel, 0,
         D=D, HALF=D // 2, RB=16, BITS=int(pool.codec.key_bits),
-        GROUP=int(getattr(pool.codec, "kq_group", 32)), num_warps=4)
+        GROUP=int(getattr(pool.codec, "kq_group", 32)), BATCHED=False, num_warps=4)
     if edge_beta > 0.0:
         rel2 = torch.empty_like(rel)
         F = HKV * D
-        _route_edge_kernel[(N,)](arot, rel, rel2, N, F, float(edge_beta),
-                                 BJ=16, BF=min(256, triton.next_power_of_2(F)), num_warps=4)
+        _route_edge_kernel[(N,)](arot, rel, rel2, N, F, float(edge_beta), rel, rel, rel,
+                                 BJ=16, BF=min(256, triton.next_power_of_2(F)), BATCHED=False,
+                                 num_warps=4)
         rel = rel2
     BN = max(16, triton.next_power_of_2(N))
     BJ = max(1, min(64, 16384 // BN))
     scr = torch.empty(3 * BN, device=dev, dtype=torch.float32)
     out = torch.empty(N, device=dev, dtype=torch.int32)
-    outpos = torch.empty(N, device=dev, dtype=torch.int64)
+    # async callers gather with the whole buffer before the count is known: keep it in range
+    outpos = (torch.zeros if async_out else torch.empty)(N, device=dev, dtype=torch.int64)
     nsel = torch.empty(1, device=dev, dtype=torch.int32)
-    _route_select_kernel[(1,)](est, okb, rel, block_indices, scr, out, outpos, nsel,
+    excl = exclude.to(torch.uint8) if exclude is not None else nsel
+    _route_select_kernel[(1,)](est, okb, rel, block_indices, scr, out, outpos, nsel, excl,
                                N, H, int(k_eff), int(kmax), float(P),
-                               BN=BN, BJ=BJ, num_warps=8 if BN >= 512 else 4)
+                               BN=BN, BJ=BJ, HAS_EXCL=exclude is not None,
+                               OFFS=nsel, NS=nsel, KFS=nsel, KMS=nsel, ESTRIDE=N, BATCHED=False,
+                               num_warps=8 if BN >= 512 else 4)
+    if async_out:
+        return out, outpos, nsel, rel
     k = int(nsel.item())                                 # the one sync per routing call
     return out[:k], outpos[:k], rel
+
+
+def route_fused_batched(Qs, blocks, anchors, pool, cos, sin, scale: float, k_effs, kbt,
+                        betas, P: float, kmaxs, R: int, exclude_slots=None):
+    """Every layer's decode route in ONE pass (three launches, no host sync).
+
+    Qs [L, H, D] (one rotated query per layer), blocks / anchors: lists of L candidate
+    tensors (pool slots and absolute anchor positions; slots are unique across layers, as
+    the pool hands each slot to one layer). k_effs / betas / kmaxs: per-layer floor, edge
+    beta (0 = no propagation) and cap, as route_fused would use for that layer alone.
+    exclude_slots: slots to leave out of every output (the callers' held sets).
+
+    -> (slots [NT] int32, anchors [NT], counts [L] int32 on device, offsets list):
+    layer l's new blocks are slots[off_l : off_l + counts[l]], best first. Same arithmetic
+    as route_fused per layer; only which blocks share a launch differs.
+    """
+    dev = Qs.device
+    L, H, D = Qs.shape
+    ns = [int(b.numel()) for b in blocks]
+    offs = [0]
+    for x in ns[:-1]:
+        offs.append(offs[-1] + x)
+    NT = offs[-1] + ns[-1]
+    slots_all = torch.cat(blocks)
+    anch_all = torch.cat(anchors)
+    meta = torch.tensor([offs, ns, list(k_effs), list(kmaxs)], dtype=torch.int32).pin_memory().to(
+        dev, non_blocking=True)
+    beta_l = torch.tensor(list(betas), dtype=torch.float32).pin_memory().to(dev, non_blocking=True)
+    ns_d = meta[1].long()
+    lid = torch.repeat_interleave(torch.arange(L, device=dev, dtype=torch.int32), ns_d, output_size=NT)
+    segs = meta[0][lid.long()]
+    segn = meta[1][lid.long()]
+    segb = beta_l[lid.long()]
+    anch = pool.anchors_K
+    HKV = anch.shape[1]
+    GPK = max(1, H // HKV)
+    st = pool.codec_state
+    kq, ks, kz = st["kq_codes"], st["kq_scale"], st["kq_zero"]
+    rpos = pool.residual_K_positions
+    rot = cos.shape[-1]
+    cos_f = cos.reshape(-1, rot)
+    sin_f = sin.reshape(-1, rot)
+    if cos_f.stride(-1) != 1 or sin_f.stride() != cos_f.stride():
+        cos_f, sin_f = cos_f.contiguous(), sin_f.contiguous()
+    T = cos_f.shape[0]
+    Qc = Qs.reshape(L * H, D)
+    if Qc.stride(-1) != 1:
+        Qc = Qc.contiguous()
+    rel = torch.empty(NT, device=dev, dtype=torch.float32)
+    est = torch.empty((H, NT), device=dev, dtype=torch.float32)
+    okb = torch.empty(NT, device=dev, dtype=torch.int8)
+    arot = torch.empty((NT, HKV, D), device=dev, dtype=anch.dtype)
+    _route_score_kernel[(NT,)](
+        Qc, slots_all, anch_all, anch, rpos, kq, ks, kz, cos_f, sin_f,
+        kbt.mn, kbt.mx, kbt.mu, kbt.var, kbt.logn,
+        kbt.valid.view(torch.uint8), kbt.mvalid.view(torch.uint8),
+        rel, est, okb, arot,
+        float(scale), 0.5 * float(scale) * float(scale), NT, T, R, kbt.mn.shape[0], HKV, GPK,
+        Qc.stride(0), anch.stride(0), anch.stride(1), rpos.stride(0),
+        kq.stride(0), kq.stride(1), kq.stride(2), ks.stride(0), ks.stride(1), ks.stride(2),
+        cos_f.stride(0), kbt.mn.stride(0), kbt.mn.stride(1), kbt.var.stride(0), kbt.var.stride(1),
+        lid, H * Qc.stride(0),
+        D=D, HALF=D // 2, RB=16, BITS=int(pool.codec.key_bits),
+        GROUP=int(getattr(pool.codec, "kq_group", 32)), BATCHED=True, num_warps=4)
+    if any(b > 0.0 for b in betas):
+        rel2 = torch.empty_like(rel)
+        F = HKV * D
+        _route_edge_kernel[(NT,)](arot, rel, rel2, NT, F, 0.0, segs, segn, segb,
+                                  BJ=16, BF=min(256, triton.next_power_of_2(F)), BATCHED=True,
+                                  num_warps=4)
+        rel = rel2
+    BN = max(16, triton.next_power_of_2(max(ns)))
+    BJ = max(1, min(64, 16384 // BN))
+    scr = torch.empty(L * 3 * BN, device=dev, dtype=torch.float32)
+    out = torch.zeros(NT, device=dev, dtype=torch.int32)
+    outpos = torch.zeros(NT, device=dev, dtype=torch.int64)
+    nsel = torch.zeros(L, device=dev, dtype=torch.int32)
+    if exclude_slots is not None and exclude_slots.numel() > 0:
+        excl = torch.isin(slots_all, exclude_slots).to(torch.uint8)
+    else:
+        excl = torch.zeros(NT, device=dev, dtype=torch.uint8)
+    _route_select_kernel[(L,)](est, okb, rel, slots_all, scr, out, outpos, nsel, excl,
+                               NT, H, 0, 0, float(P),
+                               BN=BN, BJ=BJ, HAS_EXCL=True,
+                               OFFS=meta[0], NS=meta[1], KFS=meta[2], KMS=meta[3], ESTRIDE=NT,
+                               BATCHED=True, num_warps=8 if BN >= 512 else 4)
+    return out, anch_all[outpos], nsel, offs

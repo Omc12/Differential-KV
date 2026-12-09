@@ -1411,6 +1411,44 @@ class PyTorchDKVHFWrapper:
             # correctness under replay while wrongly not deferring costs speed.
             return None, K
 
+    def _dkv_lean_ready(self, session_id: str, cur_pos: int):
+        """The lean decode session to serve this token, or None for eager."""
+        try:
+            from native_core.graph_runtime import lean_decode as _ld
+        except Exception:                                        # noqa: BLE001
+            return None
+        if not _ld.ENABLED or not str(self.device).startswith("cuda"):
+            return None
+        ls = _ld.session_for(self, session_id)
+        if ls is None:
+            return None
+        if ls.layers and ls.full():
+            ls.flush()
+        if not ls.layers:
+            retry = self.__dict__.setdefault("_dkv_lean_retry", {})
+            if retry.get(session_id, 0) > cur_pos:
+                return None
+            try:
+                ok = ls.enter(cur_pos)
+            except Exception as e:                               # noqa: BLE001
+                ok = False
+                ls.why = f"{type(e).__name__}: {e}"
+            if not ok:
+                retry[session_id] = cur_pos + 64
+                if not getattr(self, "_dkv_lean_why_logged", False):
+                    self._dkv_lean_why_logged = True
+                    print(f"[DKV] lean CUDA-graph decode not entered yet: {ls.why}",
+                          file=sys.stderr, flush=True)
+                ls.layers = {}
+                return None
+        return ls
+
+    def _dkv_lean_flush(self, session_id: str) -> None:
+        st = self.__dict__.get("_dkv_lean") or {}
+        ls = st.get(session_id)
+        if ls is not None and ls != "declined" and ls.layers:
+            ls.flush()
+
     def _dkv_publish_mutation_out(self, session_id: str) -> None:
         """Set the effective mutation-out flag for the step about to run.
 
@@ -1917,6 +1955,23 @@ class PyTorchDKVHFWrapper:
             _mbs = self.manager.get_session_micro_block_size(session_id)
             _block_capacity = max(2, int(_mbs) + 1)
             PREFILL_CHUNK = ((PREFILL_CHUNK + _block_capacity - 1) // _block_capacity) * _block_capacity
+        # DKV_PREFILL_FORWARD_CHUNKS=k (default 8 on CUDA): each prefill forward,
+        # and the attention hook's own chunk loop (_get_prefill_chunk_size),
+        # takes k chunks at a time, so the per-chunk host cost of every layer is
+        # paid once per k. The residual query sample (_qres_sample) is still
+        # drawn chunk by chunk at the same offsets, which keeps the store what
+        # a chunk-at-a-time prefill builds: Qwen2.5-3B at 32k, 318 of 152k
+        # residual rows differ (the forward's numerics; a whole-forward sample
+        # moved 29k), same greedy tokens, TTFT 11.66 -> 10.68 s on an RTX 4070
+        # SUPER (per-chunk host time 4.97 -> 0.62 s), +0.6 GB peak.
+        try:
+            _fwd_k = max(1, int(os.environ.get(
+                "DKV_PREFILL_FORWARD_CHUNKS", "8" if _is_cuda_device else "1")))
+        except ValueError:
+            _fwd_k = 1
+        self.manager._prefill_piece = PREFILL_CHUNK if _fwd_k > 1 else None
+        self.manager._prefill_fwd_k = _fwd_k
+        PREFILL_CHUNK *= _fwd_k
         new_ids_list = new_prompt_ids
         total_new = len(new_ids_list)
         outputs = None
@@ -2560,8 +2615,18 @@ class PyTorchDKVHFWrapper:
             pos_tensor = pos_cache[cur_pos].view(1, 1)
             input_ids = next_id.unsqueeze(0)
 
+            # Lean CUDA-graph decode (native_core/graph_runtime/lean_decode.py):
+            # one graph replay per token where it serves this session. It owns
+            # the session's KV between flushes, so compression is finalized at
+            # its flushes rather than here.
+            # (a call decoding only a few tokens -- the concurrency arms' residency
+            # probes -- does not pay a capture: DKV_LEAN_MIN_TOKENS, default 32)
+            _lean = (self._dkv_lean_ready(session_id, cur_pos)
+                     if max_new_tokens >= int(os.environ.get("DKV_LEAN_MIN_TOKENS", "32"))
+                     else None)
+
             # Finalize any completed CPU background compressions
-            if hasattr(self.manager, "finalize_compressed_blocks"):
+            if _lean is None and hasattr(self.manager, "finalize_compressed_blocks"):
                 self.manager.finalize_compressed_blocks()
 
             # ── Decode forward: choose execution path ──────────────────────
@@ -2578,7 +2643,21 @@ class PyTorchDKVHFWrapper:
                     except Exception: pass
                 _time_token_start = _tw.perf_counter()
 
-            if is_mps and hasattr(torch, "mps") and hasattr(torch.mps, "capture_to_graph"):
+            if _lean is not None:
+                from types import SimpleNamespace as _SN
+                try:
+                    outputs = _SN(logits=_lean.step(input_ids, pos_tensor).unsqueeze(1),
+                                  past_key_values=past_kv)
+                except Exception as _le:                         # noqa: BLE001
+                    # hand the span's tokens back and decode this session eagerly
+                    print(f"[DKV] lean CUDA-graph decode failed, eager from here: "
+                          f"{type(_le).__name__}: {_le}", file=sys.stderr, flush=True)
+                    _lean.flush()
+                    self.__dict__.setdefault("_dkv_lean", {})[session_id] = "declined"
+                    _lean = None
+            if _lean is not None:
+                pass
+            elif is_mps and hasattr(torch, "mps") and hasattr(torch.mps, "capture_to_graph"):
                 # MPS path: Metal graph capture eliminates driver overhead
                 with torch.mps.capture_to_graph():
                     outputs = self.model(
@@ -3107,6 +3186,9 @@ class PyTorchDKVHFWrapper:
             except Exception:
                 pass
 
+        # A lean decode span still holds this call's tokens: hand them to the
+        # manager now, so the session (a next turn, a save) sees every token.
+        self._dkv_lean_flush(session_id)
         # Store the generated tokens to the session token cache
         self._session_token_ids[session_id] = generated
 
@@ -3155,6 +3237,9 @@ class PyTorchDKVHFWrapper:
         if hasattr(self, "manager") and self.manager is not None:
             self.manager.clear_session(session_id)
         getattr(self, "_session_hf_cache", {}).pop(session_id, None)
+        # the lean decode's buffers and graph belong to the cleared session
+        self.__dict__.get("_dkv_lean", {}).pop(session_id, None)
+        self.__dict__.get("_dkv_lean_retry", {}).pop(session_id, None)
 
     def _custom_sample(self, logits):
         probs = torch.softmax(logits, dim=-1)

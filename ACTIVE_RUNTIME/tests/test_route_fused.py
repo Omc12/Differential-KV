@@ -147,3 +147,49 @@ def test_fused_router_bf16_pool(monkeypatch):
     out, rel = _route(monkeypatch, True, **kw)
     assert torch.allclose(rel, rel_ref, rtol=1e-5, atol=1e-4), (rel - rel_ref).abs().max()
     assert out.tolist() == ref.tolist()
+
+
+@pytest.mark.parametrize("H,HKV,ns,seed", [(12, 2, (31, 20, 47), 0), (32, 8, (128, 90, 128, 64), 1),
+                                           (14, 2, (300, 2, 17), 2)])
+@pytest.mark.parametrize("with_excl", [False, True])
+def test_batched_router_matches_per_layer(monkeypatch, H, HKV, ns, seed, with_excl):
+    """route_fused_batched (every layer in one pass) selects, per layer, exactly what
+    route_fused selects for that layer alone, held blocks excluded the same way."""
+    import native_core.srl.route_fused as rf
+    D, T, MAXRES = 128, 1024, 128
+    S = sum(ns) + 8
+    pool = _make_pool(S, T, HKV, D, MAXRES, seed)
+    g = torch.Generator(device="cuda").manual_seed(200 + seed)
+    perm = torch.randperm(S, device="cuda", generator=g)
+    cos, sin = _rope_tables(S * (T + 1) + 8, D)
+    cos, sin = cos.unsqueeze(0), sin.unsqueeze(0)
+    blocks, anchors, Qs, excl = [], [], [], []
+    o = 0
+    for n in ns:
+        b = perm[o:o + n]
+        o += n
+        blocks.append(b.to(torch.int32))
+        anchors.append((b.long() * (T + 1)).to(torch.int32))
+        Qs.append((torch.randn(H, D, device="cuda", generator=g) * 2).to(torch.float16))
+        if with_excl and n > 4:
+            excl.append(b[torch.randperm(n, device="cuda", generator=g)[: n // 3]].to(torch.int32))
+    ex = torch.cat(excl) if excl else None
+    k_effs = [16] * len(ns)
+    kmaxs = [64] * len(ns)
+    betas = [0.25 if 3 <= n <= 512 else 0.0 for n in ns]
+    R = min(64, MAXRES)
+    kbt = pool.key_box_table
+    out, anc, cnt, offs = rf.route_fused_batched(torch.stack(Qs), blocks, anchors, pool, cos, sin,
+                                                 D ** -0.5, k_effs, kbt, betas, 0.8, kmaxs, R,
+                                                 exclude_slots=ex)
+    torch.cuda.synchronize()
+    for l, n in enumerate(ns):
+        em = torch.isin(blocks[l], ex) if ex is not None else None
+        r_out, r_pos, r_cnt, _ = rf.route_fused(Qs[l], pool, blocks[l], anchors[l], cos, sin, D ** -0.5,
+                                                k_effs[l], kbt, betas[l], 0.8, kmaxs[l], R,
+                                                exclude=em, async_out=True)
+        k = int(r_cnt.item())
+        kb = int(cnt[l].item())
+        assert kb == k, (l, kb, k)
+        assert out[offs[l]:offs[l] + kb].tolist() == r_out[:k].tolist(), l
+        assert anc[offs[l]:offs[l] + kb].tolist() == anchors[l][r_pos[:k]].tolist(), l

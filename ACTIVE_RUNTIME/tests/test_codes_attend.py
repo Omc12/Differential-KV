@@ -288,3 +288,57 @@ def test_rope_by_angle_addition(monkeypatch, start):
     out = codes_fused_attend(q, pool, bi, anc.cuda(), cos, sin, None, None, 0, G, None)
     ref = reference_attend(q, pool, bi, anc.cuda(), cos, sin, None, None, 0, G, None)
     assert (out.float() - ref.float()).abs().max().item() < (2e-2 if start == 0 else 5e-2)
+
+
+@pytest.mark.parametrize("H,G,D,RD", [(8, 3, 128, 128), (2, 6, 128, 64)])
+def test_static_attend_matches_fused_and_replays(H, G, D, RD):
+    """codes_static_attend (fixed-capacity buffers, live counts on the device)
+    equals codes_fused_attend on the live prefix, and a CUDA graph captured once
+    stays right when the routed count, the slots and the window length change."""
+    from native_core.sparse_decode.codes_attend import codes_fused_attend, codes_static_attend
+    P, T, CAP, W = 40, 1024, 32, 700
+    seq = torch.randint(1, T + 1, (P,))
+    seq[4] = 0
+    anc = torch.arange(P) * (T + 1) + 3
+    pool = _make_pool(P, T, H, D, seq, anc, seed=11)
+    cos, sin = _rope_tables(P * (T + 1) + 64, RD)
+    cos, sin = cos.unsqueeze(0), sin.unsqueeze(0)
+    g = torch.Generator(device="cuda").manual_seed(5)
+    q_buf = torch.randn(1, H * G, 1, D, device="cuda", dtype=torch.bfloat16)
+    wk = torch.randn(H, W, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    wv = torch.randn(H, W, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    slots = torch.zeros(CAP, dtype=torch.int32, device="cuda")
+    anchors = torch.zeros(CAP, dtype=torch.int32, device="cuda")
+    count = torch.zeros(1, dtype=torch.int32, device="cuda")
+    wlen = torch.zeros(1, dtype=torch.int32, device="cuda")
+
+    def setup(n, L, seed):
+        gg = torch.Generator().manual_seed(seed)
+        bi = torch.randperm(P, generator=gg)[:n].to(torch.int32).cuda()
+        slots.fill_(P - 1)                       # stale entries past the count
+        anchors.fill_(0)
+        slots[:n] = bi
+        anchors[:n] = anc.cuda()[bi.long()].to(torch.int32)
+        count.fill_(n)
+        wlen.fill_(L)
+        q_buf.copy_(torch.randn(1, H * G, 1, D, generator=gg).to(q_buf))
+        return bi
+
+    def ref(bi, L):
+        return codes_fused_attend(q_buf, pool, bi, anc.cuda()[bi.long()], cos, sin,
+                                  wk.unsqueeze(0), wv.unsqueeze(0), L, G, None)
+
+    bi = setup(9, 300, 0)
+    out = codes_static_attend(q_buf, pool, slots, anchors, count, cos, sin, wk, wv, wlen, G, None)
+    assert (out.float() - ref(bi, 300).float()).abs().max().item() < 2e-2
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gout = codes_static_attend(q_buf, pool, slots, anchors, count, cos, sin, wk, wv,
+                                   wlen, G, None)
+    for n, L, seed in ((1, 1, 1), (17, 450, 2), (CAP, W, 3), (5, 256, 4)):
+        bi = setup(n, L, seed)
+        graph.replay()
+        torch.cuda.synchronize()
+        err = (gout.float() - ref(bi, L).float()).abs().max().item()
+        assert err < 2e-2, (n, L, err)
