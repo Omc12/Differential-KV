@@ -2763,62 +2763,73 @@ def resid_attn_weights(manager, blocks, k_active_all):
     rows_cpu = rows.cpu()                                                    # host sync 1
     nz = rows.nonzero()                                                      # [R,2] block-major
     counts = rows_cpu.sum(1).tolist()
-    Qf = Q.to(dev)
-    lgs = []
+    # Converted once (was after each block's row gather: the same values).
+    Qf = Q.to(dev).float()
+    nvis = ~vis
+    # Visible-query count per key row, every block at once. Sums of 0/1 are exact
+    # in any order, and the rows a block's loop skipped (no visible key) add 0,
+    # so these are the per-block counts bit for bit.
+    cnt_all = vis.float().sum(1)                                             # [N,T]
+    psum = [None] * n
     offs = 0
     G = 4                    # blocks per rotary-table call
-    c0, tabs = -G, None
+    c0, kg = -G, None
     for i in range(n):
         c = int(counts[i])
         idx = nz[offs:offs + c, 1]
         offs += c
         if not ok[i] or c == 0:
-            lgs.append(None)
             continue
-        vr = vis[i].index_select(0, idx)
         # Rotary tables for G blocks per call (a table row depends only on its
-        # position, so these are the rows the per-block call gives); the keys
-        # rotate and expand to the query heads one block at a time. Rotating
-        # every block at once held their fp32 keys, rotated keys and tables
-        # together (+9 to +50 MB of peak at 8k); a table call per block cost
-        # ~0.3 s at 32k (840 blocks).
+        # position, so these are the rows the per-block call gives), and those
+        # G blocks' keys rotated together (elementwise: the per-block bits);
+        # each block expands to the query heads on its own. Rotating every
+        # block at once held their fp32 keys, rotated keys and tables together
+        # (+9 to +50 MB of peak at 8k); a table call per block cost ~0.3 s at
+        # 32k (840 blocks).
         if i >= c0 + G:
-            c0, tabs = i, None
+            c0, kg = i, None
             cos, sin = rotary(k_active_all[:1, :1].float(), pos[i:i + G])
             if nope:
                 cos, sin = _nope_tables(cos, sin)
-            tabs = (cos.float(), sin.float())
-            del cos, sin
-        ki = k_active_all[i, :T].reshape(T, Hkv, D).transpose(0, 1).unsqueeze(0).float()
-        _, kri = apply_rotary_pos_emb(ki, ki, tabs[0][i - c0:i - c0 + 1], tabs[1][i - c0:i - c0 + 1])
-        kri = kri[0].repeat_interleave(Hq // Hkv, 0)                         # [Hq,T,D]
-        del ki
+            g = cos.shape[0]
+            ki = k_active_all[i:i + g, :T].reshape(g, T, Hkv, D).transpose(1, 2).float()
+            _, kg = apply_rotary_pos_emb(ki, ki, cos.float(), sin.float())   # [g,Hkv,T,D]
+            del ki, cos, sin
+        kri = kg[i - c0].repeat_interleave(Hq // Hkv, 0)                      # [Hq,T,D]
         # Scale and mask in place: the same values, one [Hq, m, T] fp32 copy
         # fewer live per block than the per-block form (which pays for the tables).
-        lg = torch.einsum("mhd,htd->hmt", Qf.index_select(0, idx).float(), kri).mul_(scale)
+        lg = torch.einsum("mhd,htd->hmt", Qf.index_select(0, idx), kri).mul_(scale)
         del kri
-        lg.masked_fill_(~vr.unsqueeze(0), float("-inf"))
+        lg.masked_fill_(nvis[i].index_select(0, idx).unsqueeze(0), float("-inf"))
         p = torch.softmax(lg, dim=-1)
         del lg
-        p = p.mean(0)
-        cnt = vr.float().sum(0)
-        w = p.sum(0) / cnt.clamp(min=1)
-        lgs.append((w, cnt))
-    live = [i for i, e in enumerate(lgs) if e is not None]
+        psum[i] = p.mean(0).sum(0)
+        del p
+    kg = None
+    live = [i for i in range(n) if psum[i] is not None]
     if not live:
         return out
-    pos_mask = torch.stack([lgs[i][1] for i in live]) > 0                    # [L,T]
+    cnt = cnt_all if len(live) == n else cnt_all.index_select(
+        0, torch.as_tensor(live, dtype=torch.long).to(dev, non_blocking=True))
+    # The per-block divide, clamp, normalisation and fill, as [L, T] ops
+    # (elementwise; only each block's mean over its seen rows stays per block).
+    W = torch.stack([psum[i] for i in live]) / cnt.clamp(min=1)
+    pos_mask = cnt > 0                                                       # [L,T]
     pm_cpu = pos_mask.cpu()                                                  # host sync 2
     pm_nz = pos_mask.nonzero()
     pm_counts = pm_cpu.sum(1).tolist()
     offs = 0
-    for j, i in enumerate(live):
-        w, cnt = lgs[i]
+    means = []
+    for j in range(len(live)):
         c = int(pm_counts[j])
         sel = pm_nz[offs:offs + c, 1]
         offs += c
-        w = w / w.index_select(0, sel).mean().clamp(min=1e-12)
-        out[i] = torch.where(cnt > 0, w, torch.ones_like(w))
+        means.append(W[j].index_select(0, sel).mean())
+    W = W / torch.stack(means).clamp(min=1e-12).unsqueeze(1)
+    W = torch.where(pos_mask, W, torch.ones_like(W))
+    for j, i in enumerate(live):
+        out[i] = W[j]
     return out
 
 

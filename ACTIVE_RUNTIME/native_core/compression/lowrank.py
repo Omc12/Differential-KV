@@ -663,9 +663,30 @@ def _select_residual_rows(scores, n_budget, cov_frac, runs=None, res_cap=None,
         s_np = scores_cpu.numpy()
     if s_np.shape[0] != T:                   # verify the caller, do not trust it
         s_np = scores.detach().float().cpu().numpy()
+    order = _select_residual_order_host(T, n_budget, 0.0, runs, res_cap, s_np)
+    if order is None:
+        return _topk_with_coverage(scores, n_budget, cov_frac)
+    idx = torch.from_numpy(order).to(scores.device, non_blocking=True)
+    return _TopKCov(indices=idx, values=scores[idx])
+
+
+def _select_residual_order_host(T, n_budget, cov_frac, runs, res_cap, scores_cpu):
+    """_select_residual_rows' host-decided order, as a numpy int64 array, or None
+    where that function decides on the device instead (no runs, coverage on, no
+    host scores of the right length, or no whole run fits). Both callers --
+    _select_residual_rows and the batched residual pass in
+    _compress_layer_blocks_gpu_inner -- go through here, so they cannot drift."""
+    if not runs or not _run_atomic_enabled() or (cov_frac and cov_frac > 0.0) or scores_cpu is None:
+        return None
+    import numpy as _np
+    s_np = scores_cpu if isinstance(scores_cpu, _np.ndarray) else scores_cpu.numpy()
+    if s_np.shape[0] != T:
+        return None
+    n = min(int(n_budget), T)
+    eff = n if (res_cap is None or int(res_cap) <= 0) else max(0, min(n, int(res_cap)))
     front, seen = _greedy_whole_runs(s_np, runs, T, eff)
     if not front:
-        return _topk_with_coverage(scores, n_budget, cov_frac)
+        return None
     # Vectorised. The obvious form -- argsort().tolist() then a comprehension
     # filtering on a set -- is a 256-iteration Python loop per block per layer,
     # and at ~900 blocks an 8k prefill that is the difference between 6.6% and
@@ -674,9 +695,67 @@ def _select_residual_rows(scores, n_budget, cov_frac, runs=None, res_cap=None,
     _order = _np.argsort(-s_np, kind="stable")
     _keep = _np.ones(T, dtype=bool)
     _keep[_front] = False
-    order = _np.concatenate([_front, _order[_keep[_order]]])[:n]
-    idx = torch.from_numpy(order).to(scores.device, non_blocking=True)
-    return _TopKCov(indices=idx, values=scores[idx])
+    return _np.concatenate([_front, _order[_keep[_order]]])[:n]
+
+
+def _batched_residual_rows(joint, orders, gpu_sel, filt, boosts, aws, error_K_all, error_V_all,
+                           delta_K_all, delta_V_all, max_res, heads, head_dim, cov_frac,
+                           boost_dtype, device):
+    """The per-block residual tail of _compress_layer_blocks_gpu_inner, for a whole batch at once.
+
+    Per block i the per-block form did: score = joint[i] * boost_i * aw_i; take the chosen
+    order idx (host run-atomic order, or a device top-k of score); keep idx where
+    score[idx] > threshold and either half's error > 1e-4 (store-everything blocks keep all);
+    store the first max_res kept rows' positions (int16) and fp16 deltas, padded with -1 / 0.
+    Here the same steps run as [N, *] ops. Each is elementwise, a gather, or a scatter to
+    distinct slots (multiplying by the 1.0 that stands in for a missing boost or weight is
+    exact), so the result is bit-identical. Returns (positions [N, max_res] int16 -- shared by
+    K and V --, K values, V values [N, max_res, heads, head_dim] fp16)."""
+    import numpy as _np
+    N, T = joint.shape
+    jf = joint
+    if any(b is not None for b in boosts):
+        B = _np.ones((N, T), dtype=_np.float32)
+        for i, b in enumerate(boosts):
+            if b is not None:     # the per-block form's dtype chain: boost_dtype, then fp32
+                B[i] = torch.tensor(b, dtype=boost_dtype).float().numpy()
+        jf = jf * _h2d(B, torch.float32, device)
+    if any(a is not None for a in aws):
+        ones = torch.ones(T, device=device, dtype=torch.float32)
+        jf = jf * torch.stack([a.to(torch.float32) if a is not None else ones for a in aws])
+    orders = list(orders)
+    for i, (n_res, runs, res_cap, s_cpu) in gpu_sel.items():
+        orders[i] = _select_residual_rows(jf[i], n_res, cov_frac, runs=runs, res_cap=res_cap,
+                                          scores_cpu=s_cpu).indices
+    lens = [0 if o is None else int(o.shape[0]) for o in orders]
+    L = max(lens) if lens else 0
+    pos = torch.full((N, max_res + 1), -1, device=device, dtype=torch.long)
+    if L > 0:
+        idx_h = _np.full((N, L), -1, dtype=_np.int64)
+        for i, o in enumerate(orders):
+            if lens[i] and not torch.is_tensor(o):
+                idx_h[i, :lens[i]] = o
+        idx = _h2d(idx_h, torch.long, device)
+        for i in gpu_sel:
+            if lens[i]:
+                idx[i, :lens[i]] = orders[i]
+        ic = idx.clamp(min=0)
+        keep = (jf.gather(1, ic) > _residual_error_threshold()) & (
+            (error_K_all.gather(1, ic) > 1e-4) | (error_V_all.gather(1, ic) > 1e-4))
+        if not all(filt):
+            keep = keep | ~_h2d(filt, torch.bool, device).view(-1, 1)
+        keep = keep & (idx >= 0)
+        dest = keep.cumsum(1) - 1                    # slot of each kept row, in selection order
+        dest = torch.where(keep & (dest < max_res), dest, max_res)   # the rest: a spare column
+        pos.scatter_(1, dest, idx)
+    pos = pos[:, :max_res]
+    has = (pos >= 0).unsqueeze(-1)
+    pc = pos.clamp(min=0).unsqueeze(-1)
+    vals = []
+    for d in (delta_K_all, delta_V_all):
+        g = d.gather(1, pc.expand(-1, -1, d.shape[2]))
+        vals.append(torch.where(has, g, 0.0).to(torch.float16).view(N, max_res, heads, head_dim))
+    return pos.to(torch.int16), vals[0], vals[1]
 
 
 def compress_lowrank(
@@ -1506,13 +1585,26 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
             print(f"[DKV] key box failed: {_kbe}", flush=True)
 
     # 1. Properly concatenate K and V along feat dimension [N, T, 2*H*D]
-    stacked_k = torch.cat([b.active_k.permute(0, 2, 1, 3).reshape(1, T_active, -1) for b in blocks_list], dim=0)
-    stacked_v = torch.cat([b.active_v.permute(0, 2, 1, 3).reshape(1, T_active, -1) for b in blocks_list], dim=0)
+    # Joined first, then permuted once: two copies per tensor instead of one per
+    # block plus the join (the same bytes; the old per-block copies were all
+    # alive at the join too, so the peak is unchanged).
+    _same = all(b.active_k.shape == blocks_list[0].active_k.shape
+                and b.active_v.shape == blocks_list[0].active_v.shape
+                and b.anchor_kv.shape == blocks_list[0].anchor_kv.shape for b in blocks_list)
+    if _same and blocks_list[0].active_k.shape[0] == 1:
+        stacked_k = torch.cat([b.active_k for b in blocks_list], dim=0).permute(0, 2, 1, 3).reshape(N_blocks, T_active, -1)
+        stacked_v = torch.cat([b.active_v for b in blocks_list], dim=0).permute(0, 2, 1, 3).reshape(N_blocks, T_active, -1)
+    else:
+        stacked_k = torch.cat([b.active_k.permute(0, 2, 1, 3).reshape(1, T_active, -1) for b in blocks_list], dim=0)
+        stacked_v = torch.cat([b.active_v.permute(0, 2, 1, 3).reshape(1, T_active, -1) for b in blocks_list], dim=0)
     flat_batch = torch.cat([stacked_k, stacked_v], dim=2)
     stacked_v = None                     # dead; stacked_k is read per block below
 
     # 2. Compute GPU deltas
-    stacked_anchors = torch.cat([b.anchor_kv.reshape(1, -1) for b in blocks_list], dim=0)
+    if _same:
+        stacked_anchors = torch.stack([b.anchor_kv for b in blocks_list]).reshape(N_blocks, -1)
+    else:
+        stacked_anchors = torch.cat([b.anchor_kv.reshape(1, -1) for b in blocks_list], dim=0)
     deltas = (flat_batch.float() - stacked_anchors.unsqueeze(1).float())
     import os as _local_os
     # A full finiteness reduction scans the entire [N, T, 2*H*D] batch and
@@ -2076,25 +2168,61 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
     # control first, CI contained 0 at +-1.9% of a prefill): **15.9% slower
     # prefill**, +427 ms on 8k, CI [+362, +492] ms. One [N, T] transfer here is
     # ~64 KB for a full batch and one sync instead of ~900.
+    # BATCHED RESIDUALS (DKV_FUSED_RESIDUALS, default on). The loop below used to
+    # spend ~25 device ops and one host sync (the boolean-mask index) per block
+    # rebuilding this joint score, boosting and weighting it, thresholding the
+    # chosen rows and gathering their deltas -- for a [T]-row block, all launch
+    # overhead. On the fast path the loop only makes the host-side decisions
+    # (budgets, boosts, runs, the run-atomic order) and one pass after it does the
+    # device work for the whole batch. Every step there is elementwise, a gather
+    # or a scatter of distinct slots, so the pool bytes are bit-identical to the
+    # per-block form (runs/kernels/ttft2/gate.sh). The per-block code stays for
+    # the correction-residual mode and the probes/diagnostics that read the
+    # per-block positions.
+    _fast_res = (pool is not None and T_active > 0 and _exact_keys_enabled(gpu_device)
+                 and os.environ.get("DKV_FUSED_RESIDUALS", "1") != "0"
+                 and os.environ.get("DKV_PROBE_EXACT_SIDE", "") not in ("K", "V")
+                 and not os.environ.get("DKV_DBG_RESIDUAL_TOKEN")
+                 and os.environ.get("DKV_DBG_PROBE") != "1")
     _joint_all_cpu = None
-    if T_active > 0 and _run_atomic_enabled():
+    _joint_all_gpu = None
+    if T_active > 0 and (_run_atomic_enabled() or _fast_res):
         _eV_bal_all = error_V_all
         if _v_gain is not None:
             _eV_bal_all = error_V_all * _v_gain.to(error_V_all.dtype).view(-1, 1)
-        _joint_all_cpu = torch.sqrt(
-            error_K_all.float() ** 2 + _eV_bal_all.float() ** 2).cpu().numpy()
+        _joint_all_gpu = torch.sqrt(error_K_all.float() ** 2 + _eV_bal_all.float() ** 2)
+        if _run_atomic_enabled():
+            _joint_all_cpu = _joint_all_gpu.cpu().numpy()
+    # Fast path, per block: the selected order (host int64 array; None = no
+    # residual, "gpu" = decided on the device after the loop), whether the
+    # threshold applies (False: store-everything), and the boost row / weight
+    # that multiply the joint score.
+    _f_order = [None] * N_blocks
+    _f_gpu_sel = {}
+    _f_filter = [True] * N_blocks
+    _f_boost = [None] * N_blocks
+    _f_aw = [None] * N_blocks
 
     # Collect per-block residual selections for one batched pool write below.
     _rk_pos, _rk_val, _rv_pos, _rv_val = [], [], [], []
     _aw_all = None                       # batched residual attention weights, lazily
     _aw_cpu_all = None                   # their host copy, one transfer (_weights_to_host)
+    # Who reads the int8-exact reconstruction in the loop: correction residuals and telemetry only.
+    _need_int8_recon = (not _exact_keys_enabled(gpu_device)
+                        or os.environ.get("DKV_TELEMETRY", "0") == "1")
+    # Nor does anything else in the loop on the fast path read the fp32
+    # reconstruction, so it goes now rather than after the loop: [N, T, feat]
+    # fp32 (~17 MB a batch on Llama-3.2-3B) not held through the residual
+    # weights, where the boundary's memory peaks.
+    if _fast_res and not _need_int8_recon:
+        recon_all = recon_K_all = recon_V_all = None
     for i, block in enumerate(blocks_list):
         rel_error_K = rel_error_K_all[i]
         rel_error_V = rel_error_V_all[i]
         error_K = error_K_all[i]
         error_V = error_V_all[i]
-        recon_K = recon_K_all[i]
-        recon_V = recon_V_all[i]
+        recon_K = recon_K_all[i] if recon_K_all is not None else None
+        recon_V = recon_V_all[i] if recon_V_all is not None else None
         delta_K = delta_K_all[i]
         delta_V = delta_V_all[i]
 
@@ -2336,10 +2464,14 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
                         _session_boosts[_anchor_key] = (boost_row, n_boosted, _runs)
 
                 if boost_row is not None and n_boosted > 0:
-                    _bt = _h2d(boost_row, rel_error_K.dtype, rel_error_K.device)
-                    rel_error_K = rel_error_K * _bt
-                    rel_error_V = rel_error_V * _bt
-                    _boost_vec = _bt
+                    # (rel_error_K/V * boost used to be formed here too; nothing read it.
+                    # Its one effect: a row of the wrong length raised here and the
+                    # boost was skipped, which this check keeps.)
+                    if len(boost_row) != T_active:
+                        raise ValueError(f"boost row has {len(boost_row)} entries, block {T_active}")
+                    if not _fast_res:
+                        _boost_vec = _h2d(boost_row, rel_error_K.dtype, rel_error_K.device)
+                    _f_boost[i] = boost_row
                     _boost_row_cpu = boost_row
                     try:
                         _margin = int(os.environ.get("DKV_RESIDUAL_FLOOR_MARGIN", "4"))
@@ -2403,7 +2535,13 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
         #
         # Costs one int8 quantise + [T, wr] @ [wr, feat] matmul per block at
         # prefill — the same work already paid for skip blocks, now for all.
-        if pool is not None and T_active > 0:
+        #
+        # Only the CORRECTION residuals (DKV_RESIDUAL_EXACT_KEYS=0) and the
+        # telemetry read it: with exact residuals, the default on every device,
+        # the stored values are the deltas themselves (below), so this was ~12
+        # GPU ops per block computed and dropped (~10k of the 32k boundary's 79k
+        # on Llama-3.2-3B). Skipped then; the store is unchanged.
+        if pool is not None and T_active > 0 and _need_int8_recon:
             _wr = min(U_masked.shape[2], pool.U.shape[2])          # write_rank
             _U_w = U_masked[i, :T_active, :_wr]                    # [T, wr] fp16, as written
             _V_w = V_masked[i, :_wr, :]                            # [wr, feat] fp16, as written
@@ -2429,8 +2567,13 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
             if _force_exact and T_active <= _res_cap:
                 # Every token FITS in the pool's residual budget, so store them
                 # all: no ranking decision to make, nothing gets truncated.
-                fact_positions_K = torch.arange(T_active, device=rel_error_K.device)
-                fact_positions_V = torch.arange(T_active, device=rel_error_V.device)
+                if _fast_res:
+                    import numpy as _np_l
+                    _f_order[i] = _np_l.arange(T_active, dtype=_np_l.int64)
+                    _f_filter[i] = False
+                else:
+                    fact_positions_K = torch.arange(T_active, device=rel_error_K.device)
+                    fact_positions_V = torch.arange(T_active, device=rel_error_V.device)
             else:
                 # T_active EXCEEDS the budget (or this is an ordinary block), so
                 # the choice of WHICH tokens get
@@ -2505,12 +2648,14 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
                 #
                 # rel_error_* stays as-is above: MLX uses it for the median tier
                 # (:3822) and this path mirrors that, unchanged.
-                _err_V_bal = error_V
-                if _v_gain is not None:
-                    _err_V_bal = error_V * _v_gain[i].to(error_V.dtype)
-                joint_err = torch.sqrt(error_K.float() ** 2 + _err_V_bal.float() ** 2)
-                if _boost_vec is not None:
-                    joint_err = joint_err * _boost_vec.to(joint_err.dtype)
+                joint_err = None
+                if not _fast_res:            # fast path: _joint_all_gpu, after the loop
+                    _err_V_bal = error_V
+                    if _v_gain is not None:
+                        _err_V_bal = error_V * _v_gain[i].to(error_V.dtype)
+                    joint_err = torch.sqrt(error_K.float() ** 2 + _err_V_bal.float() ** 2)
+                    if _boost_vec is not None:
+                        joint_err = joint_err * _boost_vec.to(joint_err.dtype)
                 # DKV_RESID_ATTN=1: weight each row's error by the attention it
                 # receives from a uniform sample of the prompt's own queries, so
                 # the budget repairs tokens that are read, not merely tokens the
@@ -2547,7 +2692,10 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
                         if _aw is not None:
                             manager._qres_used = getattr(manager, "_qres_used", 0) + 1
                     if _aw is not None:
-                        joint_err = joint_err * _aw.to(joint_err.dtype)
+                        if _fast_res:
+                            _f_aw[i] = _aw
+                        else:
+                            joint_err = joint_err * _aw.to(joint_err.dtype)
 
                 # RUN-ATOMIC. `_res_cap` -- not n_max_residual -- is what the pool
                 # actually keeps, and the budget FLOOR above can raise
@@ -2573,18 +2721,24 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
                             _aw_h = _aw.float().cpu()
                         _joint_cpu_i = _joint_cpu_i * _aw_h.numpy().astype(
                             _joint_cpu_i.dtype)
-                top_k_J = _select_residual_rows(
-                    joint_err, n_max_residual, _cov_frac_batch,
-                    runs=_runs, res_cap=_res_cap, scores_cpu=_joint_cpu_i)
+                if _fast_res:
+                    _f_order[i] = _select_residual_order_host(
+                        T_active, n_max_residual, _cov_frac_batch, _runs, _res_cap, _joint_cpu_i)
+                    if _f_order[i] is None:  # the device decides, on the batched score
+                        _f_gpu_sel[i] = (n_max_residual, _runs, _res_cap, _joint_cpu_i)
+                else:
+                    top_k_J = _select_residual_rows(
+                        joint_err, n_max_residual, _cov_frac_batch,
+                        runs=_runs, res_cap=_res_cap, scores_cpu=_joint_cpu_i)
 
-                _err_thr = _residual_error_threshold()   # MLX: 0.0, see resolver
-                # A token qualifies if EITHER half is non-degenerate; with one
-                # shared index set, dropping it on K alone would strand its V.
-                _idx = top_k_J.indices
-                mask_J = (top_k_J.values > _err_thr) & (
-                    (error_K[_idx] > 1e-4) | (error_V[_idx] > 1e-4))
-                fact_positions_K = _idx[mask_J]
-                fact_positions_V = fact_positions_K
+                    _err_thr = _residual_error_threshold()   # MLX: 0.0, see resolver
+                    # A token qualifies if EITHER half is non-degenerate; with one
+                    # shared index set, dropping it on K alone would strand its V.
+                    _idx = top_k_J.indices
+                    mask_J = (top_k_J.values > _err_thr) & (
+                        (error_K[_idx] > 1e-4) | (error_V[_idx] > 1e-4))
+                    fact_positions_K = _idx[mask_J]
+                    fact_positions_V = fact_positions_K
 
             # Set AFTER both branches above: when the residual budget covers the
             # whole block, blocks take the store-everything branch, and logic
@@ -2597,8 +2751,8 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
             # Answers which side limits real decode. Needs
             # DKV_MAX_RESIDUAL_TOKENS >= block size. Not a mode.
             _probe = os.environ.get("DKV_PROBE_EXACT_SIDE", "")
-            _all_rows = torch.arange(T_active, device=error_K.device)
             if _probe in ("K", "V"):
+                _all_rows = torch.arange(T_active, device=error_K.device)
                 _je = torch.sqrt(error_K.float() ** 2 + error_V.float() ** 2)
                 _other = torch.argsort(_je, descending=True)[
                     :int(os.environ.get("DKV_PROBE_OTHER_RES", "128"))]
@@ -2652,7 +2806,10 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
                 except Exception:                                    # noqa: BLE001
                     pass
 
-            if fact_positions_K.numel() > 0:
+            if _fast_res:                    # decided in the batched pass after the loop
+                fact_positions_K = fact_positions_V = None
+                residual_K_vals = None
+            elif fact_positions_K.numel() > 0:
                 # DKV_RESIDUAL_EXACT_KEYS — must match compress_lowrank's form
                 # EXACTLY (see the long comment there). The decode kernel decides
                 # add-vs-REPLACE from the same env var, so if this path kept the
@@ -2677,7 +2834,9 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
                 if _exact_keys_enabled(gpu_device):
                     fact_positions_V = fact_positions_V[:0]
 
-            if fact_positions_V.numel() > 0:
+            if fact_positions_V is None:
+                residual_V_vals = None
+            elif fact_positions_V.numel() > 0:
                 if _exact_keys_enabled(gpu_device):
                     residual_V_vals = delta_V[fact_positions_V].to(torch.float16).to(gpu_device)
                 else:
@@ -2719,11 +2878,18 @@ def _compress_layer_blocks_gpu_inner(blocks_list, rank: int, manager = None) -> 
 
         _N = len(blocks_list)
         _max_res = pool.max_residual_tokens
-        _rk_pos_pad = torch.full((_N, _max_res), -1, device=gpu_device, dtype=torch.int16)
-        _rk_val_pad = torch.zeros((_N, _max_res, heads, head_dim), device=gpu_device, dtype=torch.float16)
-        _rv_pos_pad = torch.full((_N, _max_res), -1, device=gpu_device, dtype=torch.int16)
-        _rv_val_pad = torch.zeros((_N, _max_res, heads, head_dim), device=gpu_device, dtype=torch.float16)
-        for _i in range(_N):
+        if _fast_res:
+            _rk_pos_pad, _rk_val_pad, _rv_val_pad = _batched_residual_rows(
+                _joint_all_gpu, _f_order, _f_gpu_sel, _f_filter, _f_boost, _f_aw,
+                error_K_all, error_V_all, delta_K_all, delta_V_all, _max_res,
+                heads, head_dim, _cov_frac_batch, rel_error_K_all.dtype, gpu_device)
+            _rv_pos_pad = _rk_pos_pad    # one index set for both halves (exact residuals)
+        else:
+            _rk_pos_pad = torch.full((_N, _max_res), -1, device=gpu_device, dtype=torch.int16)
+            _rk_val_pad = torch.zeros((_N, _max_res, heads, head_dim), device=gpu_device, dtype=torch.float16)
+            _rv_pos_pad = torch.full((_N, _max_res), -1, device=gpu_device, dtype=torch.int16)
+            _rv_val_pad = torch.zeros((_N, _max_res, heads, head_dim), device=gpu_device, dtype=torch.float16)
+        for _i in (range(0) if _fast_res else range(_N)):
             _fp = _rk_pos[_i]
             if _fp is not None and _fp.numel() > 0:
                 _n = min(int(_fp.numel()), _max_res)
